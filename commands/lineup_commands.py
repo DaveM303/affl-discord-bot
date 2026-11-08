@@ -1297,7 +1297,7 @@ class TeamLineupMenu(discord.ui.View):
         await self.message.edit(embed=embed, view=self)
 
         await interaction.followup.send(
-            f"✅ Lineup submitted and ready for Round {current_round}.",
+            f"✅ Lineup submitted and ready for {round_display}.",
             ephemeral=True
         )
 

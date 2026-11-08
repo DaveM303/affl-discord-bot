@@ -794,54 +794,138 @@ def _enforce_minimum_event_gap_flat(events, period_length):
         event.match_minute = event.minute
 
 
-# Category shown live in the feed -> plausible specific diagnoses (revealed
-# later via the team injury update) and a rough recovery-weeks range per
-# diagnosis. Flat/position-independent selection - same reasoning as
-# INJURY_CHANCE_PER_PLAYER below.
-INJURY_DIAGNOSES = {
-    "Knee": [("PCL sprain", (2, 4)), ("MCL sprain", (2, 5)), ("ACL tear", (30, 52)), ("meniscus tear", (3, 6))],
-    "Hamstring": [("hamstring tightness", (0, 2)), ("hamstring strain", (2, 5)), ("hamstring tear", (5, 9))],
-    "Shoulder": [("AC joint sprain", (1, 3)), ("shoulder subluxation", (2, 4)), ("dislocated shoulder", (6, 10))],
-    "Concussion": [("concussion", (1, 2))],
-    "Ankle": [("ankle sprain", (1, 3)), ("high ankle sprain", (4, 7)), ("syndesmosis injury", (6, 10))],
-    "Calf": [("calf tightness", (0, 2)), ("calf strain", (2, 4))],
-    "Groin": [("groin strain", (2, 4)), ("osteitis pubis", (4, 8))],
-    "Ribs": [("rib bruising", (0, 2)), ("fractured rib", (3, 5))],
-    "Leg": [("fractured fibula", (6, 12)), ("broken leg", (12, 16))],
-    "Quad": [("quad tightness", (0, 2)), ("quad strain", (3, 5)), ("quad tear", (8, 12))],
-}
-INJURY_CATEGORIES = list(INJURY_DIAGNOSES.keys())
+# Every in-match injury, as (category shown live in the feed, diagnosis
+# revealed later, recovery weeks range, plays on, frequency weight):
+#   - plays on: the player comes off, then returns to the ground
+#     INJURY_FOLLOW_UP_MINUTES later and finishes the game. Otherwise he's
+#     ruled out for the rest of the match.
+#   - weeks range: rolled once the round is over (see
+#     season_commands._roll_pending_injury_recoveries) - 0 means he's fine
+#     for next round. A player can play on and still miss weeks (e.g. a
+#     broken finger).
+#   - weight: how common it is relative to the others - minor knocks are
+#     common, serious injuries rare.
+# Tuned so ~65% of injured players return to the ground and ~36% miss no
+# weeks, with INJURY_CHANCE_PER_PLAYER raised to keep the number of injuries
+# that DO cost weeks the same as before. Diagnosis names are unique across
+# the table (season_commands looks the weeks range up by name), and existing
+# names were kept so injuries already on file still match. "Concussion"
+# shows on the feed as HIA (head injury assessment).
+INJURY_TABLE = [
+    ("Knee", "knee knock", (0, 0), True, 3),
+    ("Knee", "knee jarring", (0, 1), True, 2),
+    ("Knee", "MCL sprain", (2, 5), False, 2),
+    ("Knee", "PCL sprain", (2, 4), False, 1),
+    ("Knee", "meniscus tear", (3, 6), False, 1),
+    ("Knee", "ACL tear", (30, 52), False, 0.5),
+    ("Hamstring", "hamstring tightness", (0, 1), True, 4),
+    ("Hamstring", "hamstring strain", (2, 5), False, 3),
+    ("Hamstring", "hamstring tear", (5, 9), False, 1),
+    ("Shoulder", "shoulder knock", (0, 0), True, 2),
+    ("Shoulder", "AC joint sprain", (1, 3), True, 2),
+    ("Shoulder", "shoulder subluxation", (2, 4), False, 1),
+    ("Shoulder", "dislocated shoulder", (6, 10), False, 1),
+    ("Concussion", "HIA - cleared", (0, 0), True, 4),
+    ("Concussion", "concussion", (1, 2), False, 2),
+    ("Ankle", "rolled ankle", (0, 1), True, 3),
+    ("Ankle", "ankle sprain", (1, 3), True, 2),
+    ("Ankle", "high ankle sprain", (4, 7), False, 1),
+    ("Ankle", "syndesmosis injury", (6, 10), False, 0.5),
+    ("Calf", "calf tightness", (0, 1), True, 3),
+    ("Calf", "calf strain", (2, 4), False, 2),
+    ("Groin", "groin tightness", (0, 1), True, 2),
+    ("Groin", "groin strain", (2, 4), False, 2),
+    ("Groin", "osteitis pubis", (4, 8), True, 0.5),
+    ("Ribs", "rib bruising", (0, 2), True, 3),
+    ("Ribs", "fractured rib", (3, 5), False, 1),
+    ("Thigh", "corked thigh", (0, 1), True, 4),
+    ("Leg", "fractured fibula", (6, 12), False, 0.5),
+    ("Leg", "broken leg", (12, 16), False, 0.3),
+    ("Quad", "quad tightness", (0, 1), True, 3),
+    ("Quad", "quad strain", (3, 5), False, 2),
+    ("Quad", "quad tear", (8, 12), False, 0.5),
+    ("Hand", "dislocated finger", (0, 0), True, 2),
+    ("Hand", "broken finger", (2, 4), True, 1),
+]
 
-# ~0.57 injuries per match on average (a second ~25% cut, ~44% down total
-# from the original 1/match), spread across roughly 46 player-appearances
-# (23 per team, on-ground and bench combined) - flat, position-independent,
-# same reasoning as the eventual real injury system.
-INJURY_CHANCE_PER_PLAYER = 1.0 / 81  # ~1.2%
+# Category -> [(diagnosis, weeks range)] - the shape other modules read
+# (season_commands builds its diagnosis -> weeks lookup from this).
+INJURY_DIAGNOSES = {}
+for _category, _diagnosis, _weeks, _plays_on, _weight in INJURY_TABLE:
+    INJURY_DIAGNOSES.setdefault(_category, []).append((_diagnosis, _weeks))
+INJURY_CATEGORIES = list(INJURY_DIAGNOSES.keys())
+# Diagnoses the player returns to the ground from (see INJURY_TABLE).
+RETURNS_DIAGNOSES = {d for _c, d, _w, plays_on, _x in INJURY_TABLE if plays_on}
+_INJURY_WEIGHTS = [weight for *_, weight in INJURY_TABLE]
+del _category, _diagnosis, _weeks, _plays_on, _weight
+
+# ~0.84 injuries per match on average, spread across roughly 46
+# player-appearances (23 per team, on-ground and bench combined) - flat,
+# position-independent. Raised from 1/81 (~0.57/match) when minor,
+# play-on injuries were added to INJURY_TABLE: ~64% of injuries now cost
+# weeks (was ~94%), so 0.84 x 0.64 keeps the injuries that cost weeks at
+# the same ~0.54/match as before - the extra injuries are knocks the player
+# recovers from.
+INJURY_CHANCE_PER_PLAYER = 1.0 / 55  # ~1.8%
+
+
+# An injured player always comes off. INJURY_FOLLOW_UP_MINUTES later (in-game
+# minutes, running across quarter breaks) the feed reports the outcome: a
+# plays-on diagnosis (RETURNS_DIAGNOSES) comes back on, anything else is
+# ruled out for the rest of the match. Keyed on the diagnosis, which is also
+# what season_commands._roll_pending_injury_recoveries re-rolls the weeks out
+# from, so the in-game outcome always matches the injury on file.
+INJURY_FOLLOW_UP_MINUTES = (10, 20)
 
 
 def _generate_injury(player, rng):
     """Rolls a full injury (category + specific diagnosis + recovery weeks)
-    for one player. The caller decides what to actually reveal - the live
-    feed only ever shows MatchEvent.injury_category."""
-    category = rng.choice(INJURY_CATEGORIES)
-    diagnosis, (min_weeks, max_weeks) = rng.choice(INJURY_DIAGNOSES[category])
+    for one player, weighted by INJURY_TABLE's frequency weights. The caller
+    decides what to actually reveal - the live feed only ever shows
+    MatchEvent.injury_category."""
+    category, diagnosis, (min_weeks, max_weeks), _plays_on, _weight = rng.choices(
+        INJURY_TABLE, weights=_INJURY_WEIGHTS, k=1)[0]
     recovery_weeks = rng.randint(min_weeks, max_weeks)
     return category, diagnosis, recovery_weeks
 
 
-# Match Review Panel report reasons -> plausible specific charges (revealed
-# later once the panel hands down its sanction, same withhold-the-detail
-# pattern as INJURY_DIAGNOSES) and a rough suspension-games range per
-# charge. Flat/position-independent selection.
-REPORT_REASONS = {
-    "Striking": [("striking - low impact", (0, 1)), ("striking - medium impact", (2, 3)), ("striking - high impact", (4, 6))],
-    "Rough Conduct": [("rough conduct - low impact", (0, 2)), ("rough conduct - high impact", (3, 4))],
-    "Dangerous Tackle": [("dangerous tackle - low impact", (0, 2)), ("dangerous tackle - high impact", (3, 5))],
-    "High Contact": [("high contact - low impact", (0, 1)), ("high contact - medium impact", (2, 3))],
-    "Unsportsmanlike Conduct": [("unsportsmanlike conduct", (1, 2))],
-    "Umpire Contact": [("umpire contact", (1, 2))],
+# Match Review Panel reports, as (reason shown live in the feed, charge
+# revealed once the panel sits, suspension games range, names a victim,
+# chance the victim is injured, injuries it can cause):
+#   - names a victim: the feed names the opposition player involved ("High
+#     Bump on X"). Umpire contact and unsportsmanlike conduct have none.
+#   - injury chance / injuries: the victim is hurt that often, with one of
+#     those INJURY_TABLE diagnoses (picked by their usual frequency) - he
+#     comes off and is covered exactly like any other injured player.
+# Charge names are unique (season_commands looks the games range up by name).
+REPORT_TABLE = [
+    ("High Bump", "high bump - low impact", (0, 1), True, 0.0, ()),
+    ("High Bump", "high bump - medium impact", (2, 3), True, 0.5, ("HIA - cleared", "concussion")),
+    ("High Bump", "high bump - high impact", (4, 6), True, 1.0, ("HIA - cleared", "concussion")),
+    ("Dangerous Tackle", "dangerous tackle - low impact", (0, 1), True, 0.0, ()),
+    ("Dangerous Tackle", "dangerous tackle - medium impact", (2, 3), True, 0.5, ("HIA - cleared", "concussion")),
+    ("Dangerous Tackle", "dangerous tackle - high impact", (4, 5), True, 1.0, ("HIA - cleared", "concussion")),
+    ("Striking", "striking - low impact", (0, 1), True, 0.0, ()),
+    ("Striking", "striking - medium impact", (2, 3), True, 0.0, ()),
+    ("Striking", "striking - high impact", (4, 6), True, 1.0, ("concussion", "HIA - cleared", "fractured rib")),
+    ("Tripping", "tripping", (0, 1), True, 0.0, ()),
+    ("Unsportsmanlike Conduct", "unsportsmanlike conduct", (0, 2), False, 0.0, ()),
+    ("Umpire Contact", "umpire contact", (0, 1), False, 0.0, ()),
+]
+# How often each reason comes up when a player is reported - high bumps and
+# dangerous tackles most, then striking, then the rest. A reason's charges
+# are equally likely within it.
+REPORT_REASON_WEIGHTS = {
+    "High Bump": 3, "Dangerous Tackle": 3, "Striking": 2,
+    "Tripping": 1, "Unsportsmanlike Conduct": 1, "Umpire Contact": 1,
 }
+
+# Reason -> [(charge, games range)] - the shape season_commands reads.
+REPORT_REASONS = {}
+for _reason, _charge, _games, *_rest in REPORT_TABLE:
+    REPORT_REASONS.setdefault(_reason, []).append((_charge, _games))
 REPORT_CATEGORIES = list(REPORT_REASONS.keys())
+del _reason, _charge, _games, _rest
 
 # ~1-2 suspensions per week (league-wide) is the target - injuries land at
 # roughly 0.57/match (INJURY_CHANCE_PER_PLAYER above, ~46 rolls/match), so
@@ -853,13 +937,23 @@ REPORT_CHANCE_PER_PLAYER = 1.0 / 545  # ~0.18%
 
 
 def _generate_report(player, rng):
-    """Rolls a full Match Review Panel report (category + specific charge +
-    suspension games) for one player. The caller decides what to actually
-    reveal - the live feed only ever shows MatchEvent.report_category."""
-    category = rng.choice(REPORT_CATEGORIES)
-    charge, (min_games, max_games) = rng.choice(REPORT_REASONS[category])
-    suspension_games = rng.randint(min_games, max_games)
-    return category, charge, suspension_games
+    """Rolls a full Match Review Panel report for one player - its REPORT_TABLE
+    row (reason, charge, games range, names a victim, injury chance,
+    injuries) plus the suspension games. The caller decides what to actually
+    reveal - the live feed only ever shows the reason (and the victim)."""
+    reason = rng.choices(REPORT_CATEGORIES, weights=[REPORT_REASON_WEIGHTS[r] for r in REPORT_CATEGORIES], k=1)[0]
+    row = rng.choice([r for r in REPORT_TABLE if r[0] == reason])
+    min_games, max_games = row[2]
+    return row, rng.randint(min_games, max_games)
+
+
+def _generate_report_injury(diagnoses, rng):
+    """One injury from a report's possible injuries, weighted by their usual
+    INJURY_TABLE frequency. Returns (category, diagnosis, recovery_weeks)."""
+    rows = [r for r in INJURY_TABLE if r[1] in diagnoses]
+    category, diagnosis, (min_weeks, max_weeks), _plays_on, _weight = rng.choices(
+        rows, weights=[r[4] for r in rows], k=1)[0]
+    return category, diagnosis, rng.randint(min_weeks, max_weeks)
 
 
 class MatchEvent:
@@ -871,15 +965,17 @@ class MatchEvent:
     __slots__ = (
         "kind", "quarter", "minute", "match_minute", "team_name", "player",
         "injury_category", "injury_diagnosis", "injury_recovery_weeks",
-        "report_category", "report_charge", "report_suspension_games",
+        "report_category", "report_charge", "report_suspension_games", "report_victim",
         "after_siren", "siren_beater_winner", "rushed",
     )
 
     def __init__(self, kind, quarter, minute, match_minute, team_name, player,
                  injury_category=None, injury_diagnosis=None, injury_recovery_weeks=None,
                  report_category=None, report_charge=None, report_suspension_games=None,
-                 after_siren=False, siren_beater_winner=False, rushed=False):
-        self.kind = kind  # "goal" / "behind" / "injury" / "report"
+                 report_victim=None, after_siren=False, siren_beater_winner=False, rushed=False):
+        # "goal" / "behind" / "injury" / "report", or an injury's follow-up:
+        # "injury_return" (back on the ground) / "injury_ruled_out"
+        self.kind = kind
         self.quarter = quarter  # 1-4
         self.minute = minute  # position within that quarter, 0..quarter_length
         self.match_minute = match_minute  # absolute position across the whole match - what events sort/pace by
@@ -891,6 +987,7 @@ class MatchEvent:
         self.report_category = report_category
         self.report_charge = report_charge
         self.report_suspension_games = report_suspension_games
+        self.report_victim = report_victim  # the opposition Player involved, or None (umpire contact etc.)
         self.after_siren = after_siren  # this shot landed right after its quarter's siren
         self.siren_beater_winner = siren_beater_winner  # Q4 after-siren GOAL that won the match
         self.rushed = rushed  # a "behind" the defense conceded rather than the shooter's own accuracy - see RUSHED_BEHIND_CHANCE
@@ -1154,6 +1251,9 @@ class TeamMatchResult:
         # improve slightly, since some of what would have been their
         # behinds are instead uncredited. See RUSHED_BEHIND_CHANCE.
         self.rushed_behinds = 0
+        # Who's on the ground at full time (players off injured excluded, the
+        # bench cover in their place) - set by _simulate_match_core.
+        self.active_players = list(players)
 
     @property
     def goals(self):
@@ -1436,6 +1536,13 @@ def _shot_count(own_strengths, opp_strengths, league_avg_ovr, variance, rng):
     """Expected scoring shots for one team, drawn from a Poisson-ish distribution
     whose mean is nudged by this team's offense (forward + a midfield share)
     minus the opponent's defense (backline + a midfield share)."""
+    return _draw_shot_total(_expected_shots(own_strengths, opp_strengths, league_avg_ovr), variance, rng)
+
+
+def _expected_shots(own_strengths, opp_strengths, league_avg_ovr):
+    """_shot_count's mean - split out so a match with several periods (players
+    off injured part of the way through) can average it over time before the
+    one total is drawn."""
     attacking = (
         own_strengths["forward"] * FORWARD_OFFENSE_SHARE
         + own_strengths["midfield"] * MIDFIELD_OFFENSE_SHARE
@@ -1446,14 +1553,16 @@ def _shot_count(own_strengths, opp_strengths, league_avg_ovr, variance, rng):
     )
     diff = attacking - suppression - league_avg_ovr * _LEAGUE_AVG_BASELINE_WEIGHT
     expected = BASE_SHOTS_PER_TEAM + diff * SHOT_DIFF_SENSITIVITY
-    expected = max(8.0, expected)  # floor - even a weak team gets some looks
+    return max(8.0, expected)  # floor - even a weak team gets some looks
 
+
+def _draw_shot_total(expected, variance, rng):
     spread = max(0.05, variance)
     shots = rng.gauss(expected, expected * 0.18 * spread)
     return max(4, round(shots))
 
 
-def _disposal_count(own_strengths, opp_strengths, variance, rng):
+def _disposal_count(own_strengths, opp_strengths, variance, rng, scale=1.0):
     """Expected TEAM total disposals, driven by overall team strength vs. the
     opponent's - not the forward/defense split shots use, since ball-winning
     is a whole-team contest (led by midfield, but backs and forwards both
@@ -1465,7 +1574,8 @@ def _disposal_count(own_strengths, opp_strengths, variance, rng):
     opp_avg = (opp_strengths["defense"] + opp_strengths["midfield"] + opp_strengths["forward"]) / 3
     diff = own_avg - opp_avg
     expected = BASE_DISPOSALS_PER_TEAM + diff * DISPOSAL_DIFF_SENSITIVITY
-    expected = max(250.0, expected)  # floor - even a weak team touches the ball plenty in AFL
+    expected = max(250.0, expected) * scale  # floor - even a weak team touches the ball plenty in AFL
+    # scale: the share of the match this is for (see _simulate_match_core's periods)
 
     # Low variance coefficient relative to shots/other stats - since two
     # teams each draw an INDEPENDENT Gaussian total, the gap between them has
@@ -1477,7 +1587,7 @@ def _disposal_count(own_strengths, opp_strengths, variance, rng):
     # the "no meaningful disparity in close games" target.
     spread = max(0.05, variance)
     total = rng.gauss(expected, expected * 0.015 * spread)
-    return max(200, round(total))
+    return max(round(200 * scale), round(total))
 
 
 def shot_role_weight(player):
@@ -1556,7 +1666,7 @@ def _goal_chance(shooter, league_avg_ovr):
     return min(BASE_GOAL_ACCURACY_OTHER + 0.06, max(BASE_GOAL_ACCURACY_OTHER - 0.06, chance))
 
 
-def _simulate_disposals(team_players, own_strengths, opp_strengths, variance, rng):
+def _simulate_disposals(team_players, own_strengths, opp_strengths, variance, rng, scale=1.0):
     """Team-total-first, same shape as goals: _disposal_count() rolls one
     number for the whole team (driven by relative team strength), then that
     total is split across the 23 players proportionally by disposal_tier
@@ -1568,7 +1678,7 @@ def _simulate_disposals(team_players, own_strengths, opp_strengths, variance, rn
     a fixed ratio every match (only the team total varies), which produces
     an unrealistically narrow game-to-game range for every individual
     player even though the team total itself has plausible variance."""
-    team_total = _disposal_count(own_strengths, opp_strengths, variance, rng)
+    team_total = _disposal_count(own_strengths, opp_strengths, variance, rng, scale)
 
     weights = []
     for p in team_players:
@@ -1596,10 +1706,11 @@ def _simulate_disposals(team_players, own_strengths, opp_strengths, variance, rn
 
 def _simulate_tiered_stat(all_players, league_avg_ovr, variance, rng,
                            weight_fn, base_rate,
-                           sensitivity_above, sensitivity_below, floor):
+                           sensitivity_above, sensitivity_below, floor, scale=1.0):
     """Shared generator for marks/tackles/spoils - same weight * base *
     OVR-sensitivity shape as disposals, parameterized per stat. weight_fn is
-    called as weight_fn(player) -> numeric weight (0.0-1.0-ish)."""
+    called as weight_fn(player) -> numeric weight (0.0-1.0-ish). scale is the
+    share of the match being generated (see _simulate_match_core's periods)."""
     stat_lines = {}
     for p in all_players:
         tier_weight = weight_fn(p)
@@ -1609,13 +1720,13 @@ def _simulate_tiered_stat(all_players, league_avg_ovr, variance, rng,
         # Same fix as disposals: OVR bonus scales WITH the tier weight so a
         # low-tier player's raw OVR can't override their positional ceiling
         ovr_nudge = sensitivity * ovr_diff * tier_weight
-        expected = max(floor, base + ovr_nudge)
+        expected = max(floor, base + ovr_nudge) * scale
         value = max(0, round(rng.gauss(expected, expected * 0.35 * max(0.05, variance))))
         stat_lines[p.player_id] = value
     return stat_lines
 
 
-def _simulate_hitouts(all_players, league_avg_ovr, variance, rng):
+def _simulate_hitouts(all_players, league_avg_ovr, variance, rng, scale=1.0):
     """Ruck players get a continuous OVR-scaled hitout count (same shape as
     the other tiered stats). Everyone else is always exactly 0.
 
@@ -1633,7 +1744,7 @@ def _simulate_hitouts(all_players, league_avg_ovr, variance, rng):
         if p.position in HITOUT_RUCK_POSITIONS and player_group(p) == "ruck":
             ovr_diff = p.effective_ovr - league_avg_ovr
             sensitivity = HITOUT_OVR_SENSITIVITY_ABOVE_AVG if ovr_diff >= 0 else HITOUT_OVR_SENSITIVITY_BELOW_AVG
-            expected = max(10.0, BASE_HITOUTS + sensitivity * ovr_diff)
+            expected = max(10.0, BASE_HITOUTS + sensitivity * ovr_diff) * scale
             value = max(0, round(rng.gauss(expected, expected * 0.25 * max(0.05, variance))))
         else:
             value = 0
@@ -1641,21 +1752,30 @@ def _simulate_hitouts(all_players, league_avg_ovr, variance, rng):
     return stat_lines
 
 
-def _simulate_team_shots(team_players, opp_strengths, own_strengths, league_avg_ovr, variance, rng, result,
+def _simulate_team_shots(periods, side, league_avg_ovr, variance, rng, result,
                           team_name=None, quarter_lengths=None, events=None):
-    """Resolves one team's shots. When quarter_lengths/events are supplied
-    (the live-feed path), each scoring shot also becomes a MatchEvent placed
-    at a random quarter/minute and appended to the shared events list -
-    same resolved shots, just also captured before the loop discards their
-    order, per the Live Match Feed design doc."""
-    # Every on-field player is shot-eligible - SHOT_ROLE_WEIGHT is what keeps
-    # forwards dominant and defenders rare, not pool membership.
-    if not team_players:
-        return
+    """Resolves one team's shots across the match's periods (see
+    _build_periods - one period for a match with nobody off injured). The
+    total is drawn once from the time-weighted mean of each period's expected
+    shots; each shot then lands in a period in proportion to its length and
+    that period's rate, and is taken by a player on the ground at the time.
 
-    total_shots = _shot_count(own_strengths, opp_strengths, league_avg_ovr, variance, rng)
+    When quarter_lengths/events are supplied (the live-feed path), each scoring
+    shot also becomes a MatchEvent at a time inside its period."""
+    rates = []
+    for period in periods:
+        own, opp = period.strengths(side)
+        rates.append(_expected_shots(own, opp, league_avg_ovr) * (period.end - period.start))
+    match_length = periods[-1].end - periods[0].start
+    total_shots = _draw_shot_total(sum(rates) / match_length, variance, rng)
 
     for _ in range(total_shots):
+        period = periods[0] if len(periods) == 1 else rng.choices(periods, weights=rates, k=1)[0]
+        team_players = period.players(side)
+        # Every on-field player is shot-eligible - SHOT_ROLE_WEIGHT is what keeps
+        # forwards dominant and defenders rare, not pool membership.
+        if not team_players:
+            continue
         shooter = _pick_shooter(team_players, rng)
         line = result.stat_lines[shooter.player_id]
         kind = None
@@ -1679,10 +1799,226 @@ def _simulate_team_shots(team_players, opp_strengths, own_strengths, league_avg_
         # else: shot missed entirely, no stat recorded
 
         if kind is not None and events is not None:
-            quarter = rng.choice((1, 2, 3, 4))
-            minute = rng.uniform(0, quarter_lengths[quarter - 1])
-            match_minute = sum(quarter_lengths[:quarter - 1]) + minute
+            match_minute = rng.uniform(period.start, period.end)
+            quarter, minute = _quarter_and_minute(match_minute, quarter_lengths)
             events.append(MatchEvent(kind, quarter, minute, match_minute, team_name, shooter, rushed=rushed))
+
+
+# ---------------------------------------------------------------------------
+# In-match injuries - players off the ground, covered by the bench
+# ---------------------------------------------------------------------------
+
+def _quarter_and_minute(match_minute, quarter_lengths):
+    """An absolute match minute -> (quarter 1-4, minute within that quarter)."""
+    elapsed = 0.0
+    for quarter, length in enumerate(quarter_lengths, start=1):
+        if match_minute < elapsed + length or quarter == len(quarter_lengths):
+            return quarter, match_minute - elapsed
+        elapsed += length
+
+
+def _lineup_rows(players):
+    """{slot: (player_id, name, position, overall_rating)} for a lineup."""
+    return {p.slot: (p.player_id, p.name, p.position, p.overall_rating) for p in players}
+
+
+def _players_from_rows(rows, rng):
+    players = [Player(*row, slot) for slot, row in rows.items()]
+    _resolve_bench_groups([p for p in players if p.slot in INTERCHANGE_SLOTS], rng)
+    return players
+
+
+def _lineup_strength(rows):
+    """Mean line strength of a lineup - what _cover_absence compares options
+    by. A fixed seed keeps the choice deterministic (bench ties only)."""
+    strengths = _team_strengths(_players_from_rows(rows, random.Random(0)))
+    return sum(strengths.values()) / 3
+
+
+def _cover_absence(rows, player_id):
+    """Takes one player off a lineup and covers his slot with a limited
+    reshuffle - the stronger of:
+      (a) a bench player straight into the vacated slot, or
+      (b) an on-field player into the vacated slot, and a bench player into
+          the slot he left.
+    Nothing else moves, so losing a player can never "fix" unrelated parts of
+    a coach's lineup and make the team stronger. A bench player going off
+    just shrinks the bench; with no bench left the team plays a man down."""
+    slot = next(s for s, row in rows.items() if row[0] == player_id)
+    rows = dict(rows)
+    del rows[slot]
+    if slot in INTERCHANGE_SLOTS:
+        return rows
+    bench = [s for s in rows if s in INTERCHANGE_SLOTS]
+    on_field = [s for s in rows if s not in INTERCHANGE_SLOTS]
+    options = []
+    for b in bench:
+        direct = dict(rows)
+        direct[slot] = direct.pop(b)
+        options.append(direct)
+        for m in on_field:
+            swap = dict(rows)
+            swap[slot] = swap[m]
+            swap[m] = swap.pop(b)
+            options.append(swap)
+    if not options:
+        return rows
+    return max(options, key=_lineup_strength)
+
+
+class _Period:
+    """One stretch of a match with the same players on the ground - every
+    injury and every return starts a new one."""
+    __slots__ = ("start", "end", "home_players", "away_players", "home_strengths", "away_strengths")
+
+    def players(self, side):
+        return self.home_players if side == "home" else self.away_players
+
+    def strengths(self, side):
+        """(own, opponent) strengths for one side."""
+        if side == "home":
+            return self.home_strengths, self.away_strengths
+        return self.away_strengths, self.home_strengths
+
+
+def _build_periods(home_players, away_players, absences, match_length, rng, home_ground_advantage):
+    """Splits the match at every injury and every return. Each period's
+    lineup starts from the ORIGINAL lineup, then takes off whoever is off at
+    that moment and covers them one at a time in injury order
+    (_cover_absence) - so a returning player is simply back in his own slot,
+    and anyone still off is covered afresh. absences: (side, player_id,
+    start, end) sorted by start. With nobody off it's one period using the
+    original Player objects untouched."""
+    bounds = sorted({0.0, match_length}
+                    | {a[2] for a in absences if a[2] < match_length}
+                    | {a[3] for a in absences if a[3] < match_length})
+    originals = {"home": home_players, "away": away_players}
+    original_rows = {side: _lineup_rows(players) for side, players in originals.items()}
+    cache = {}
+
+    def lineup(side, moment):
+        off = tuple(pid for s, pid, start, end in absences if s == side and start <= moment < end)
+        if not off:
+            return originals[side]
+        if (side, off) not in cache:
+            rows = original_rows[side]
+            for pid in off:
+                rows = _cover_absence(rows, pid)
+            cache[(side, off)] = _players_from_rows(rows, rng)
+        return cache[(side, off)]
+
+    periods = []
+    for start, end in zip(bounds, bounds[1:]):
+        if end <= start:
+            continue
+        moment = (start + end) / 2
+        period = _Period()
+        period.start, period.end = start, end
+        period.home_players = lineup("home", moment)
+        period.away_players = lineup("away", moment)
+        period.home_strengths = _team_strengths(period.home_players)
+        if home_ground_advantage:
+            period.home_strengths = _apply_home_ground_advantage(period.home_strengths)
+        period.away_strengths = _team_strengths(period.away_players)
+        periods.append(period)
+    return periods
+
+
+def _roll_injuries_and_reports(home_team_name, home_players, away_team_name, away_players,
+                               quarter_lengths, rng, events):
+    """Rolls every in-match injury and report up front (so the scoring can
+    react to them), appending their events - plus each injury's follow-up
+    (back on, or ruled out) INJURY_FOLLOW_UP_MINUTES later, unless that would
+    be after full time. Returns the absences, (side, player_id, start, end)
+    sorted by start: an injured player is off from the injury until he comes
+    back on, or for the rest of the match."""
+    match_length = sum(quarter_lengths)
+    absences = []
+
+    def injure(side, team_name, p, category, diagnosis, recovery_weeks, start):
+        """Adds an injury, its follow-up and the player's absence."""
+        quarter, minute = _quarter_and_minute(start, quarter_lengths)
+        events.append(MatchEvent(
+            "injury", quarter, minute, start, team_name, p,
+            injury_category=category, injury_diagnosis=diagnosis, injury_recovery_weeks=recovery_weeks,
+        ))
+        returns = diagnosis in RETURNS_DIAGNOSES
+        follow_up = start + rng.uniform(*INJURY_FOLLOW_UP_MINUTES)
+        if follow_up < match_length:
+            f_quarter, f_minute = _quarter_and_minute(follow_up, quarter_lengths)
+            events.append(MatchEvent(
+                "injury_return" if returns else "injury_ruled_out", f_quarter, f_minute, follow_up, team_name, p,
+                injury_category=category, injury_diagnosis=diagnosis,
+            ))
+        end = follow_up if returns and follow_up < match_length else match_length
+        absences.append((side, p.player_id, start, end))
+
+    teams = (("home", home_team_name, home_players), ("away", away_team_name, away_players))
+    for side, team_name, players in teams:
+        for p in players:
+            if rng.random() < INJURY_CHANCE_PER_PLAYER:
+                category, diagnosis, recovery_weeks = _generate_injury(p, rng)
+                injure(side, team_name, p, category, diagnosis, recovery_weeks, rng.uniform(0, match_length))
+
+    def on_ground(player_id, at):
+        return not any(pid == player_id and start <= at < end for _s, pid, start, end in absences)
+
+    # Reports after the injuries: a player can't be reported while he's off,
+    # and a report can injure its victim, who then comes off too.
+    for side, team_name, players in teams:
+        opp_side, opp_name, opp_players = teams[1] if side == "home" else teams[0]
+        for p in players:
+            if rng.random() >= REPORT_CHANCE_PER_PLAYER:
+                continue
+            row, suspension_games = _generate_report(p, rng)
+            reason, charge, _games, names_victim, injury_chance, injuries = row
+            at = next((t for t in (rng.uniform(0, match_length) for _ in range(10)) if on_ground(p.player_id, t)), None)
+            if at is None:
+                continue
+            victim = None
+            if names_victim:
+                # Anyone on the opposition not already hurt this match.
+                hurt = {pid for _s, pid, _st, _en in absences}
+                candidates = [o for o in opp_players if o.player_id not in hurt]
+                victim = rng.choice(candidates) if candidates else None
+            quarter, minute = _quarter_and_minute(at, quarter_lengths)
+            events.append(MatchEvent(
+                "report", quarter, minute, at, team_name, p,
+                report_category=reason, report_charge=charge, report_suspension_games=suspension_games,
+                report_victim=victim,
+            ))
+            if victim is not None and injuries and rng.random() < injury_chance:
+                category, diagnosis, recovery_weeks = _generate_report_injury(injuries, rng)
+                injure(opp_side, opp_name, victim, category, diagnosis, recovery_weeks, min(at + 0.01, match_length - 0.01))
+
+    absences.sort(key=lambda a: a[2])
+    return absences
+
+
+def _keep_absent_players_off_the_scoresheet(events, quarter_lengths):
+    """_enforce_minimum_event_gap nudges events up to a few seconds apart,
+    which could slide a goal across its own scorer's injury (or return) on
+    the feed. Puts any such goal/behind back just outside the player's
+    off-ground window."""
+    follow_ups = {e.player.player_id: e for e in events if e.kind in ("injury_return", "injury_ruled_out")}
+    moved = False
+    for injury in [e for e in events if e.kind == "injury"]:
+        pid = injury.player.player_id
+        follow_up = follow_ups.get(pid)
+        end = follow_up.match_minute if follow_up is not None and follow_up.kind == "injury_return" else float("inf")
+        for e in events:
+            if e.kind not in ("goal", "behind") or e.after_siren or e.player.player_id != pid:
+                continue
+            if not (injury.match_minute <= e.match_minute < end):
+                continue
+            if e.match_minute - injury.match_minute <= end - e.match_minute:
+                e.quarter, e.minute = injury.quarter, max(0.0, injury.minute - 0.01)
+            else:
+                e.quarter, e.minute = follow_up.quarter, follow_up.minute + 0.01
+            e.match_minute = sum(quarter_lengths[:e.quarter - 1]) + e.minute
+            moved = True
+    if moved:
+        events.sort(key=lambda e: e.match_minute)
 
 
 # Extra time (finals-only draw-breaker) - two short halves, repeated in
@@ -2058,20 +2394,28 @@ def _simulate_match_core(home_team_name, home_lineup, away_team_name, away_lineu
     home_result = TeamMatchResult(home_team_name, home_players)
     away_result = TeamMatchResult(away_team_name, away_players)
 
-    home_strengths = _team_strengths(home_players)
-    if home_ground_advantage:
-        home_strengths = _apply_home_ground_advantage(home_strengths)
-    away_strengths = _team_strengths(away_players)
-
     events = None
     quarter_lengths = None
+    absences = []
+    match_length = 1.0  # any length will do with nobody off - one period
     if build_events:
         events = []
         quarter_lengths = [quarter_length_minutes(rng) for _ in range(4)]
+        match_length = sum(quarter_lengths)
+        # Rolled BEFORE the scoring, so an injured player can come off and the
+        # rest of the match plays out without him (see _build_periods).
+        absences = _roll_injuries_and_reports(home_team_name, home_players, away_team_name, away_players,
+                                              quarter_lengths, rng, events)
 
-    _simulate_team_shots(home_players, away_strengths, home_strengths, league_avg_ovr, variance, rng, home_result,
+    periods = _build_periods(home_players, away_players, absences, match_length, rng, home_ground_advantage)
+    # Who's on the ground at full time - for the after-siren shot here, and
+    # extra time (see simulate_extra_time_half's callers).
+    home_result.active_players = periods[-1].home_players
+    away_result.active_players = periods[-1].away_players
+
+    _simulate_team_shots(periods, "home", league_avg_ovr, variance, rng, home_result,
                           team_name=home_team_name, quarter_lengths=quarter_lengths, events=events)
-    _simulate_team_shots(away_players, home_strengths, away_strengths, league_avg_ovr, variance, rng, away_result,
+    _simulate_team_shots(periods, "away", league_avg_ovr, variance, rng, away_result,
                           team_name=away_team_name, quarter_lengths=quarter_lengths, events=events)
 
     after_siren_events = []
@@ -2097,9 +2441,9 @@ def _simulate_match_core(home_team_name, home_lineup, away_team_name, away_lineu
 
         eligible_teams = []
         if home_score_at_siren >= away_score_at_siren - AFTER_SIREN_MAX_DEFICIT and home_score_at_siren <= away_score_at_siren:
-            eligible_teams.append((home_players, home_result, home_team_name))
+            eligible_teams.append((home_result.active_players, home_result, home_team_name))
         if away_score_at_siren >= home_score_at_siren - AFTER_SIREN_MAX_DEFICIT and away_score_at_siren <= home_score_at_siren:
-            eligible_teams.append((away_players, away_result, away_team_name))
+            eligible_teams.append((away_result.active_players, away_result, away_team_name))
         # Both scores equal - both entries above already include the tied
         # team (>= and <= both hold), so eligible_teams naturally ends up
         # with both sides in that case without any extra handling.
@@ -2118,10 +2462,16 @@ def _simulate_match_core(home_team_name, home_lineup, away_team_name, away_lineu
                 ordinal += 1
 
     def apply_stat(stat_name, generator, *generator_args):
-        for players, result in ((home_players, home_result), (away_players, away_result)):
-            values = generator(players, *generator_args)
-            for player_id, value in values.items():
-                setattr(result.stat_lines[player_id], stat_name, value)
+        # Generated per period, for the players on the ground in it and scaled
+        # to its share of the match, then summed - a player off injured for
+        # part of the game ends up with a proportionally smaller line.
+        for period in periods:
+            scale = (period.end - period.start) / match_length
+            for side, result in (("home", home_result), ("away", away_result)):
+                values = generator(period.players(side), *generator_args, scale=scale)
+                for player_id, value in values.items():
+                    line = result.stat_lines[player_id]
+                    setattr(line, stat_name, getattr(line, stat_name) + value)
 
     def mark_weight(p):
         # Natural position only - marking contests happen all over the
@@ -2134,13 +2484,13 @@ def _simulate_match_core(home_team_name, home_lineup, away_team_name, away_lineu
     # Disposals need each team's OWN/OPPONENT strengths (like shots), not
     # just a flat league_avg_ovr comparison like the other tiered stats -
     # doesn't fit apply_stat's generic per-team-independent signature.
-    for players, result, own_str, opp_str in (
-        (home_players, home_result, home_strengths, away_strengths),
-        (away_players, away_result, away_strengths, home_strengths),
-    ):
-        values = _simulate_disposals(players, own_str, opp_str, variance, rng)
-        for player_id, value in values.items():
-            result.stat_lines[player_id].disposals = value
+    for period in periods:
+        scale = (period.end - period.start) / match_length
+        for side, result in (("home", home_result), ("away", away_result)):
+            own_str, opp_str = period.strengths(side)
+            values = _simulate_disposals(period.players(side), own_str, opp_str, variance, rng, scale=scale)
+            for player_id, value in values.items():
+                result.stat_lines[player_id].disposals += value
 
     apply_stat("marks", _simulate_tiered_stat, league_avg_ovr, variance, rng,
                mark_weight, BASE_MARKS,
@@ -2166,29 +2516,10 @@ def _simulate_match_core(home_team_name, home_lineup, away_team_name, away_lineu
     apply_stat("hitouts", _simulate_hitouts, league_avg_ovr, variance, rng)
 
     if build_events:
-        for team_name, players in ((home_team_name, home_players), (away_team_name, away_players)):
-            for p in players:
-                if rng.random() < INJURY_CHANCE_PER_PLAYER:
-                    category, diagnosis, recovery_weeks = _generate_injury(p, rng)
-                    quarter = rng.choice((1, 2, 3, 4))
-                    minute = rng.uniform(0, quarter_lengths[quarter - 1])
-                    match_minute = sum(quarter_lengths[:quarter - 1]) + minute
-                    events.append(MatchEvent(
-                        "injury", quarter, minute, match_minute, team_name, p,
-                        injury_category=category, injury_diagnosis=diagnosis, injury_recovery_weeks=recovery_weeks,
-                    ))
-                if rng.random() < REPORT_CHANCE_PER_PLAYER:
-                    category, charge, suspension_games = _generate_report(p, rng)
-                    quarter = rng.choice((1, 2, 3, 4))
-                    minute = rng.uniform(0, quarter_lengths[quarter - 1])
-                    match_minute = sum(quarter_lengths[:quarter - 1]) + minute
-                    events.append(MatchEvent(
-                        "report", quarter, minute, match_minute, team_name, p,
-                        report_category=category, report_charge=charge, report_suspension_games=suspension_games,
-                    ))
         events.sort(key=lambda e: e.match_minute)
         _enforce_minimum_event_gap(events, quarter_lengths)
         events.sort(key=lambda e: e.match_minute)
+        _keep_absent_players_off_the_scoresheet(events, quarter_lengths)
 
         _mark_siren_beater_winners(events, home_team_name, away_team_name)
 

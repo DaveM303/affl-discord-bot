@@ -731,6 +731,29 @@ async def _roll_pending_report_suspensions(db, next_round_num):
     return {suspension_id for suspension_id, _, _ in pending}
 
 
+def finals_status(slot_code, won, season_number):
+    """Where a team stands after a finals result, for its round summary -
+    following finals_bracket.py's paths (a QF loser gets a second chance in
+    the semis, every other loser is out). None for a match with no slot."""
+    if not slot_code:
+        return None
+    stage = slot_code[:2]
+    if won:
+        return {
+            "WC": "Advanced to Elimination Finals",
+            "QF": "Advanced to Preliminary Finals",
+            "EF": "Advanced to Semi Finals",
+            "SF": "Advanced to Preliminary Finals",
+            "PF": "Advanced to the Grand Final",
+            "GF": f"Season {season_number} Premiers 🏆",
+        }.get(stage)
+    if stage == "QF":
+        return "Advanced to Semi Finals"
+    if stage == "GF":
+        return f"Season {season_number} Runners-up"
+    return f"Eliminated from S{season_number} Finals"
+
+
 async def post_round_summaries(bot, db, season_id, season_number, current_round, regular_rounds, total_rounds, ranked_ladder, next_round_num):
     """Posts a personalized round-summary embed to each team's own channel
     once every match in the round has been simulated - their result, their
@@ -766,6 +789,15 @@ async def post_round_summaries(bot, db, season_id, season_number, current_round,
         (season_id, current_round)
     )
     matches = await cursor.fetchall()
+
+    # Each finals match's bracket slot (QF1, SF2...) - for the Status line.
+    cursor = await db.execute(
+        """SELECT fb.match_id, fb.slot_code FROM finals_bracket fb
+           JOIN matches m ON m.match_id = fb.match_id
+           WHERE m.season_id = ? AND m.round_number = ?""",
+        (season_id, current_round)
+    )
+    slot_by_match = dict(await cursor.fetchall())
 
     for match_id, home_team_id, away_team_id, home_score, away_score, home_name, home_emoji_id, away_name, away_emoji_id in matches:
         home_emoji = get_team_emoji_str(bot, home_emoji_id)
@@ -812,10 +844,16 @@ async def post_round_summaries(bot, db, season_id, season_number, current_round,
             # call site in advance_to_next_round), so there's no meaningful
             # position to show during finals; the line is omitted entirely
             # rather than showing a stale/misleading "unavailable".
+            # During finals a "Status" line takes its place - where the team
+            # stands in the bracket after this result (see finals_status).
             ladder_line = None
             if current_round <= regular_rounds:
                 position = position_by_team.get(team_id)
                 ladder_line = f"Ladder position: **{position}{_ordinal_suffix(position)}**" if position else "Ladder position: unavailable"
+            else:
+                status = finals_status(slot_by_match.get(match_id), own_score > opp_score, season_number)
+                if status:
+                    ladder_line = f"Status: **{status}**"
 
             # This team's own goalkickers + best-performed players, scoped
             # to just team_id (not both sides of the match) - "BEST" is the

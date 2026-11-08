@@ -1250,7 +1250,7 @@ class FilterPlayersView(discord.ui.View):
             description = "\n".join(lines)
 
         embed = discord.Embed(
-            title=f"Player Search ({len(self.players)} found)",
+            title="Player Search",
             description=description,
             color=discord.Color.purple()
         )

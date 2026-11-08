@@ -306,7 +306,10 @@ async def load_context(db, season_id, bot):
         """SELECT marquee_id, round_number, home_team_id, away_team_id, timeslot, name FROM fixture_marquees
            ORDER BY round_number IS NULL, round_number, marquee_id"""
     )
-    marquees = await cursor.fetchall()
+    # Listed in play order: by round, then timeslot (a game with no set
+    # timeslot after the round's timed ones), "Any round" games last.
+    marquees = sorted(await cursor.fetchall(), key=lambda m: (
+        m[1] is None, m[1] or 0, m[4] is None, fg.timeslot_order(m[4]) if m[4] else (0, 0), m[0]))
     cursor = await db.execute(
         "SELECT COUNT(*) FROM matches WHERE season_id = ? AND round_number <= ?", (season_id, regular_rounds)
     )

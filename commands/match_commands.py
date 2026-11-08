@@ -11,7 +11,7 @@ from utils import (is_admin_user, get_team_emoji_str, build_team_options, fetch_
                    fetch_stat_seasons, add_season_select, add_share_button)
 from match_sim import (
     simulate_match, simulate_match_with_events, format_score, DEFAULT_VARIANCE,
-    Player, MatchEvent, simulate_extra_time_half, simulate_extra_time_after_siren_shot,
+    MatchEvent, simulate_extra_time_half, simulate_extra_time_after_siren_shot,
 )
 from commands.scratch_lineup import ScratchMatchMainMenuView, fetch_scratch_lineup_tuples, PostFullStatsView
 from fixture_generator import short_timeslot
@@ -132,9 +132,22 @@ def _event_message(event, team_emoji, home_emoji, away_emoji, running_home_goals
         # category only, exact charge/suspension length withheld until the
         # Match Review Panel hands down its sanction - same withhold-the-
         # detail pattern as injuries above.
-        return f"{clock} - :rotating_light: REPORTED - {team_emoji}**{p.name}** - {event.report_category}"
-    # injury - category only, diagnosis/recovery withheld per design doc §03
-    return f"{clock} - :ambulance: INJURY - {team_emoji}**{p.name}** - {event.injury_category}"
+        line = f"{clock} - :rotating_light: REPORTED - {team_emoji}**{p.name}** - {event.report_category}"
+        if event.report_victim is not None:
+            # The opposition player involved - shown with his own team's emoji.
+            victim_emoji = home_emoji if team_emoji == away_emoji else away_emoji
+            line += f" on {victim_emoji}**{event.report_victim.name}**"
+        return line
+    # An injured player comes off; 10-20 minutes later he's either back on or
+    # ruled out (see match_sim.RETURNS_DIAGNOSES).
+    if event.kind == "injury_return":
+        return f"{clock} - ✅ {team_emoji}**{p.name}** has returned to the ground"
+    if event.kind == "injury_ruled_out":
+        return f"{clock} - ❌ {team_emoji}**{p.name}** has been ruled out for the rest of the match"
+    # injury - category only, diagnosis/recovery withheld per design doc §03.
+    # A concussion is called a HIA (head injury assessment) on the feed.
+    category = "HIA" if event.injury_category == "Concussion" else event.injury_category
+    return f"{clock} - :ambulance: INJURY - {team_emoji}**{p.name}** - {category}"
 
 
 def _extra_time_info_embed():
@@ -1229,8 +1242,10 @@ class MatchCommands(commands.Cog):
         objects' underlying stat lines keep accumulating rather than a
         fresh match starting."""
         feed_channel = view.feed_channel
-        home_players = [Player(*row) for row in state.home_lineup]
-        away_players = [Player(*row) for row in state.away_lineup]
+        # Whoever was on the ground at full time - a player off injured (ruled
+        # out, or not back yet) stays off, with his bench cover in his place.
+        home_players = state.result.home.active_players
+        away_players = state.result.away.active_players
 
         displayed_period = state.displayed_extra_time_period
         # Suppressed when skipping straight from extra_time_idle (Skip to
@@ -1829,10 +1844,8 @@ class MatchCommands(commands.Cog):
                 f"and won't match the forced total until Q4 ends."
             )
         elif force == "after_siren_winner":
-            home_players = [Player(*row) for row in team1_lineup]
-            away_players = [Player(*row) for row in team2_lineup]
             self._force_after_siren_winner(
-                result, events, quarter_lengths, home_players, away_players,
+                result, events, quarter_lengths, result.home.active_players, result.away.active_players,
                 team1_name, team2_name, random.Random(),
             )
             force_note = "\n⚠️ Q4's after-siren shot has been forced to be a winning goal."
@@ -1921,10 +1934,8 @@ class MatchCommands(commands.Cog):
                         f"and won't match the forced total until Q4 ends."
                     )
                 elif force == "after_siren_winner":
-                    home_players = [Player(*row) for row in team1_lineup]
-                    away_players = [Player(*row) for row in team2_lineup]
                     self._force_after_siren_winner(
-                        result, events, quarter_lengths, home_players, away_players,
+                        result, events, quarter_lengths, result.home.active_players, result.away.active_players,
                         team1_name, team2_name, random.Random(),
                     )
                     force_note = "\n⚠️ Q4's after-siren shot has been forced to be a winning goal."

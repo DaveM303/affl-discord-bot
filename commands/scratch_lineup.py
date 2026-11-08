@@ -32,6 +32,9 @@ from commands.lineup_commands import (
 )
 from match_sim import INTERCHANGE_SLOTS, format_score
 
+# The lineup editor's team-filter value for players with no team (delisted).
+DELISTED_FILTER = "delisted"
+
 # Discord SelectOption caps at 100 chars per label - a scratch team name
 # needs to survive round-tripping through that plus the "vs " prefix used
 # when picking an opponent, so keep it comfortably short at creation time.
@@ -651,7 +654,10 @@ class ScratchLineupEditorView(discord.ui.View):
         self.lineup = lineup  # {position_name: {player_id, name, pos, rating}}
         self.manage_view = manage_view
         self.selected_position = None
+        # A teams.team_id, DELISTED_FILTER, or None (nothing picked yet)
         self.team_filter_id = None
+        # Name search across every player - overrides the team filter while set
+        self.search = None
         self.filtered_players = []
         self.player_page = 0
         self.message = None
@@ -669,7 +675,7 @@ class ScratchLineupEditorView(discord.ui.View):
         # free for buttons - unlike the real lineup editor's LineupView,
         # which has just two Selects (position, player) and so can use row
         # 2 for its Prev/Next buttons.
-        if self.selected_position and self.team_filter_id is not None:
+        if self.selected_position and (self.team_filter_id is not None or self.search):
             await self._load_filtered_players(db)
             self.add_item(_ScratchPlayerSelect(self))
             add_page_buttons(self, self.player_page, (len(self.filtered_players) + 24) // 25,
@@ -678,9 +684,20 @@ class ScratchLineupEditorView(discord.ui.View):
         if self.selected_position and self.selected_position in self.lineup:
             self.add_item(_ScratchClearPositionButton(self))
 
+        if self.selected_position:
+            search_btn = discord.ui.Button(
+                label=f"🔍 {self.search}"[:80] if self.search else "🔍 Search",
+                style=discord.ButtonStyle.primary if self.search else discord.ButtonStyle.secondary, row=3,
+            )
+            search_btn.callback = self._search_callback
+            self.add_item(search_btn)
+
         back_btn = discord.ui.Button(label="← Back to Manage Scratch Teams", style=discord.ButtonStyle.secondary, row=4)
         back_btn.callback = self._back_callback
         self.add_item(back_btn)
+
+    async def _search_callback(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(_ScratchPlayerSearchModal(self))
 
     async def _go_to_player_page(self, interaction: discord.Interaction, page):
         self.player_page = page
@@ -695,18 +712,24 @@ class ScratchLineupEditorView(discord.ui.View):
         await interaction.response.edit_message(embed=embed, view=self.manage_view)
 
     async def _load_filtered_players(self, db):
-        # team_filter_id is always a real teams.team_id here (including the
-        # real "Draft Pool" team row - see fetch_teams_for_dropdown's
-        # include_draft_pool=True below). Draft Pool is a genuine roster,
-        # not a stand-in for delisted players: those have team_id IS NULL
-        # and are deliberately NOT reachable from this picker, matching the
-        # user's explicit "draft pool should only be players on the draft
-        # pool team" correction.
-        cursor = await db.execute(
-            """SELECT player_id, name, position, overall_rating, age
-               FROM players WHERE team_id = ? ORDER BY overall_rating DESC""",
-            (self.team_filter_id,)
-        )
+        """The players the player dropdown offers: a name search across every
+        player (any team, the Draft Pool, delisted) while one is set, else
+        the picked team's roster - a real teams.team_id (Draft Pool
+        included, see fetch_teams_for_dropdown's include_draft_pool=True)
+        or DELISTED_FILTER for players with no team (team_id IS NULL)."""
+        columns = "SELECT player_id, name, position, overall_rating, age FROM players"
+        if self.search:
+            # instr rather than LIKE, so a typed % or _ is just a character.
+            cursor = await db.execute(
+                f"{columns} WHERE instr(lower(name), lower(?)) > 0 ORDER BY overall_rating DESC",
+                (self.search,)
+            )
+        elif self.team_filter_id == DELISTED_FILTER:
+            cursor = await db.execute(f"{columns} WHERE team_id IS NULL ORDER BY overall_rating DESC")
+        else:
+            cursor = await db.execute(
+                f"{columns} WHERE team_id = ? ORDER BY overall_rating DESC", (self.team_filter_id,)
+            )
         self.filtered_players = await cursor.fetchall()
 
     def get_sorted_players(self):
@@ -727,9 +750,14 @@ class ScratchLineupEditorView(discord.ui.View):
     def create_embed(self):
         """Same field-grid layout as the real team lineup editor
         (LineupView.create_embed) via the shared build_lineup_field_text."""
+        description = "Select a position from the dropdown, then choose a player to fill it."
+        if self.selected_position and self.search:
+            description += f"\nSearch: **'{self.search}'** ({len(self.filtered_players)} found)"
+        elif self.selected_position and self.team_filter_id == DELISTED_FILTER:
+            description += f"\nShowing: **Delisted players** ({len(self.filtered_players)})"
         embed = discord.Embed(
             title=f"{self.team_name} - Lineup Editor",
-            description="Select a position from the dropdown, then choose a player to fill it.",
+            description=description,
             color=discord.Color.green()
         )
 
@@ -774,20 +802,24 @@ class _ScratchTeamFilterSelect(discord.ui.Select):
     def __init__(self, parent_view, teams):
         # include_draft_pool=True: Draft Pool is a real teams row (undrafted
         # players actually sit on it, players.team_id = that row's
-        # team_id) - it belongs in this list like any other team, not as a
-        # separate synthetic option. Delisted players (players.team_id IS
-        # NULL) are a different, unrelated group and are NOT reachable from
-        # this filter at all, per the user's explicit correction.
+        # team_id) - it belongs in this list like any other team. Delisted
+        # players (players.team_id IS NULL) get their own option at the end.
+        selected = None if parent_view.search else parent_view.team_filter_id
         options = build_team_options(
             parent_view.cog.bot, teams,
-            selected=parent_view.team_filter_id,
+            selected=selected if selected != DELISTED_FILTER else None,
             include_draft_pool=True,
         )
+        options = options[:DISCORD_SELECT_MAX_OPTIONS - 1] + [discord.SelectOption(
+            label="Delisted players", value=DELISTED_FILTER, default=selected == DELISTED_FILTER,
+        )]
         super().__init__(placeholder="Filter players by team...", options=options)
         self.parent_view = parent_view
 
     async def callback(self, interaction: discord.Interaction):
-        self.parent_view.team_filter_id = int(self.values[0])
+        value = self.values[0]
+        self.parent_view.team_filter_id = value if value == DELISTED_FILTER else int(value)
+        self.parent_view.search = None  # picking a team ends a search
         self.parent_view.player_page = 0
         async with aiosqlite.connect(DB_PATH) as db:
             await self.parent_view.refresh_components(db)
@@ -854,6 +886,29 @@ class _ScratchPlayerSelect(discord.ui.Select):
             self.parent_view.player_page = 0
             await self.parent_view.refresh_components(db)
 
+        await interaction.response.edit_message(
+            embed=self.parent_view.create_embed(), view=self.parent_view
+        )
+
+
+class _ScratchPlayerSearchModal(discord.ui.Modal, title="Search Players"):
+    """Name search for the scratch lineup editor's player dropdown - across
+    every player, whatever team (or none). Blank clears the search."""
+
+    def __init__(self, parent_view):
+        super().__init__()
+        self.parent_view = parent_view
+        self.name = discord.ui.TextInput(
+            label="Name contains", placeholder="e.g. smith - leave blank to clear the search",
+            default=parent_view.search, required=False, max_length=50,
+        )
+        self.add_item(self.name)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        self.parent_view.search = self.name.value.strip() or None
+        self.parent_view.player_page = 0
+        async with aiosqlite.connect(DB_PATH) as db:
+            await self.parent_view.refresh_components(db)
         await interaction.response.edit_message(
             embed=self.parent_view.create_embed(), view=self.parent_view
         )
