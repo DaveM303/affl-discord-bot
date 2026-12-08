@@ -8,10 +8,12 @@ from discord import app_commands
 import aiosqlite
 from config import DB_PATH
 from utils import (is_admin_user, get_team_emoji_str, build_team_options, fetch_teams_for_dropdown, add_page_buttons,
-                   fetch_stat_seasons, add_season_select, add_share_button)
+                   fetch_stat_seasons, add_season_select, add_share_button, stat_table_header, stat_table_row,
+                   STAT_TABLE_LEGEND)
 from match_sim import (
+    fantasy_points_of,
     simulate_match, simulate_match_with_events, format_score, DEFAULT_VARIANCE,
-    MatchEvent, simulate_extra_time_half, simulate_extra_time_after_siren_shot,
+    MatchEvent, simulate_extra_time_half, simulate_extra_time_after_siren_shot, MELEE_CHARGE,
 )
 from commands.scratch_lineup import ScratchMatchMainMenuView, fetch_scratch_lineup_tuples, PostFullStatsView
 from fixture_generator import short_timeslot
@@ -64,6 +66,12 @@ WHARFIE_TIME_DELAY_SECONDS = 3  # real seconds after the goal it follows
 _active_live_match = None
 
 
+def _live_match_started_message(control_channel, feed_channel):
+    """/scratchmatch's reply once a live match is set up."""
+    return (f"✅ Live match ready - start it from the control panel in {control_channel.mention}. "
+            f"The feed posts in {feed_channel.mention}.")
+
+
 def _group_events_by_quarter(events):
     by_quarter = {1: [], 2: [], 3: [], 4: []}
     for e in events:
@@ -94,20 +102,21 @@ QUARTER_END_LABELS = {1: "QUARTER TIME", 2: "HALF TIME", 3: "THREE QUARTER TIME"
 # then behinds) rather than a bare goals count - there's no separate
 # Behinds button, a behind on its own isn't worth its own leaderboard view.
 STAT_LABELS = {
+    "fantasy_points": "Fantasy Points",
     "goals": "Goals", "disposals": "Disposals",
     "marks": "Marks", "tackles": "Tackles", "spoils": "Spoils", "hitouts": "Hitouts",
+    "clearances": "Clearances", "score_involvements": "Score Involvements",
+    "rebound_50s": "Rebound 50s", "intercept_marks": "Intercept Marks",
 }
-BOX_SCORE_PLAYERS_PER_PAGE = 16
+# 12 players = ~143 code spans an embed, under Discord's ~200 formatting cap
+# (see utils.STAT_TABLE_COLUMNS).
+BOX_SCORE_PLAYERS_PER_PAGE = 12
+# The match stats screen's "Sort by" options - player name, then every stat.
+BOX_SCORE_SORT_LABELS = {"name": "Player Name", **STAT_LABELS}
 
-# Rounds offered at once by the Match Centre's round dropdown. Discord caps a
-# Select at 25 options while a season can reach 29 rounds (24 regular + 5
-# finals), so the dropdown shows a window of this size that the Earlier/Later
-# buttons scroll.
+# Options a dropdown pages through at once - Discord caps a Select at 25
+# (e.g. a team's season of matches in _TeamMatchesView).
 ROUND_WINDOW_SIZE = 25
-# When a season's rounds don't fit in one round dropdown, its first page
-# ("Earlier Rounds") holds the first this-many rounds, and the rest go on
-# the next page ("Later Rounds").
-EARLIER_ROUNDS_PAGE_SIZE = 14
 
 
 def _event_message(event, team_emoji, home_emoji, away_emoji, running_home_goals, running_home_behinds,
@@ -195,29 +204,27 @@ def format_match_result_line(home_emoji, away_emoji, home_goals, home_behinds, a
     return f"{home_emoji}{home_str} {verb} {away_emoji}{away_str}"
 
 
-def _rank_box_score_players(data, stat_key):
-    """Both teams' players combined into one list, sorted by whichever
-    stat is currently selected. "goals" sorts by goals then behinds (the
-    G.B display doubles as the tiebreak order, matching how a real
-    goalkicking list reads). Module-level (not a MatchCommands method) -
-    it's pure and needs no cog/bot state, and _MatchStatsView is opened
-    from more than one fixture view (MatchCentreView or _TeamMatchesView),
-    which don't share a common "self.cog" path back to the same cog
-    instance - keeping this a free function sidesteps that entirely."""
-    if stat_key == "goals":
-        return sorted(data["players"], key=lambda p: (-p["goals"], -p["behinds"]))
-    return sorted(data["players"], key=lambda p: -p[stat_key])
+def _rank_box_score_players(data, sort_key):
+    """Both teams' players combined into one list, in the match stats
+    screen's sort order: "name" A-Z, otherwise highest first by that stat
+    (ties by name). "goals" sorts by goals then behinds, the way a
+    goalkicking list reads. Module-level (not a MatchCommands method) - it's
+    pure, and _MatchStatsView is opened from several views that don't share
+    a path back to the cog."""
+    if sort_key == "name":
+        return sorted(data["players"], key=lambda p: p["name"].lower())
+    if sort_key == "goals":
+        return sorted(data["players"], key=lambda p: (-p["goals"], -p["behinds"], p["name"].lower()))
+    return sorted(data["players"], key=lambda p: (-p.get(sort_key, 0), p["name"].lower()))
 
 
-def build_box_score_embed(data, stat_key, page=0):
-    """The /matchcentre analogue of build_final_result_embed - shows every
-    player who played (not just the top 3 goalkickers/disposal-getters),
-    both teams combined into one list sorted by whichever single stat is
-    currently selected (stat_key, e.g. "goals"), paginated
-    BOX_SCORE_PLAYERS_PER_PAGE at a time rather than relying on
-    embed-field chunking. `data` is MatchCommands._fetch_box_score_data's
-    return value. Module-level for the same reason as
-    _rank_box_score_players above - see that docstring."""
+def build_box_score_embed(data, sort_key, page=0):
+    """A completed match's stats for /matchcentre: every player who played,
+    both teams in one list in sort_key order (see _rank_box_score_players),
+    BOX_SCORE_PLAYERS_PER_PAGE a page. Each player is two lines - team
+    emoji, name and OVR, then their whole stat line as a stat table row
+    (utils.stat_table_row) under the headers. `data` is
+    MatchCommands._fetch_box_score_data's return value."""
     from commands.season_commands import get_round_name
 
     result_line = format_match_result_line(
@@ -227,32 +234,29 @@ def build_box_score_embed(data, stat_key, page=0):
     home_score = data["home_goals"] * 6 + data["home_behinds"]
     away_score = data["away_goals"] * 6 + data["away_behinds"]
 
-    embed = discord.Embed(
-        title=result_line,
-        description=f"{get_round_name(data['round_number'], data['regular_rounds'])}, Season {data['season_number']}",
-        color=discord.Color.green() if home_score >= away_score else discord.Color.orange()
-    )
-
-    ranked = _rank_box_score_players(data, stat_key)
+    ranked = _rank_box_score_players(data, sort_key)
     start = page * BOX_SCORE_PLAYERS_PER_PAGE
     page_players = ranked[start:start + BOX_SCORE_PLAYERS_PER_PAGE]
+    entries = [f"{p['emoji']}{p['name']} ({p['ovr']})\n" + stat_table_row(lambda key, p=p: p.get(key, 0))
+               for p in page_players]
 
-    lines = []
-    for p in page_players:
-        stat_display = f"{p['goals']}.{p['behinds']}" if stat_key == "goals" else str(p[stat_key])
-        lines.append(f"{p['emoji']}{p['name']} ({p['ovr']}) — **{stat_display}**")
-
+    description = (f"{get_round_name(data['round_number'], data['regular_rounds'])}, Season {data['season_number']}"
+                   f" · Sorted by **{BOX_SCORE_SORT_LABELS[sort_key]}**\n\n"
+                   + stat_table_header() + "\n\n" + ("\n".join(entries) or "No players."))
+    embed = discord.Embed(
+        title=result_line,
+        description=description,
+        color=discord.Color.green() if home_score >= away_score else discord.Color.orange()
+    )
     total_pages = max(1, -(-len(ranked) // BOX_SCORE_PLAYERS_PER_PAGE))
-    field_name = STAT_LABELS[stat_key]
-    if total_pages > 1:
-        field_name += f" (Page {page + 1}/{total_pages})"
-    embed.add_field(name=field_name, value="\n".join(lines) or "No players.", inline=False)
-
+    page_note = f"Page {page + 1}/{total_pages} · " if total_pages > 1 else ""
+    embed.set_footer(text=page_note + STAT_TABLE_LEGEND)
     return embed
 
 
 SPEED_PRESETS = [1, 5, 15]  # seconds - selectable live from the control panel
 DEFAULT_SPEED_SECONDS = 15  # matches the original fixed BASELINE_DELAY_SECONDS
+MELEE_LINE_DELAY_SECONDS = 1.0  # between the reports of one melee, at any speed
 
 
 def _paced_delay(minutes_apart, baseline_seconds=DEFAULT_SPEED_SECONDS):
@@ -745,10 +749,14 @@ class MatchCommands(commands.Cog):
                 p = stat_line.player
                 await db.execute(
                     """INSERT OR REPLACE INTO player_match_stats
-                       (match_id, player_id, team_id, disposals, goals, behinds, marks, tackles, spoils, hitouts, brownlow_votes, best_fairest_votes)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                       (match_id, player_id, team_id, disposals, goals, behinds, marks, tackles, spoils, hitouts,
+                        rebound_50s, intercept_marks, clearances, score_involvements, position_name,
+                        brownlow_votes, best_fairest_votes)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (match_id, p.player_id, team_id, stat_line.disposals, stat_line.goals, stat_line.behinds,
                      stat_line.marks, stat_line.tackles, stat_line.spoils, stat_line.hitouts,
+                     stat_line.rebound_50s, stat_line.intercept_marks, stat_line.clearances,
+                     stat_line.score_involvements, p.slot,
                      brownlow_votes_by_player_id.get(p.player_id, 0),
                      best_fairest_votes_by_player_id.get(p.player_id, 0))
                 )
@@ -775,7 +783,8 @@ class MatchCommands(commands.Cog):
             )
 
         for event in events:
-            if event.kind != "report":
+            # Melee reports never cost a suspension, so they aren't saved.
+            if event.kind != "report" or event.report_charge == MELEE_CHARGE:
                 continue
             # Suspension length is deliberately left TBC here (games_missed/
             # games_remaining both NULL), exactly mirroring the injuries
@@ -1038,7 +1047,9 @@ class MatchCommands(commands.Cog):
 
         cursor = await db.execute(
             """SELECT pms.team_id, p.name, p.overall_rating, pms.disposals, pms.goals, pms.behinds,
-                      pms.marks, pms.tackles, pms.spoils, pms.hitouts, pms.player_id
+                      pms.marks, pms.tackles, pms.spoils, pms.hitouts, pms.player_id,
+                      pms.rebound_50s, pms.intercept_marks, pms.clearances, pms.score_involvements,
+                      pms.position_name, p.position
                FROM player_match_stats pms
                JOIN players p ON pms.player_id = p.player_id
                WHERE pms.match_id = ?""",
@@ -1062,7 +1073,8 @@ class MatchCommands(commands.Cog):
             away_team_id: get_team_emoji_str(self.bot, away_emoji_id),
         }
         players = []
-        for team_id, name, ovr, disposals, goals, behinds, marks, tackles, spoils, hitouts, player_id in stat_rows:
+        for (team_id, name, ovr, disposals, goals, behinds, marks, tackles, spoils, hitouts, player_id,
+             rebound_50s, intercept_marks, clearances, score_involvements, slot, position) in stat_rows:
             if team_id == home_team_id:
                 home_goals += goals
             else:
@@ -1072,7 +1084,13 @@ class MatchCommands(commands.Cog):
                 "name": name, "ovr": ovr, "emoji": team_emoji_by_id[team_id],
                 "disposals": disposals, "goals": goals, "behinds": behinds,
                 "marks": marks, "tackles": tackles, "spoils": spoils, "hitouts": hitouts,
+                "rebound_50s": rebound_50s, "intercept_marks": intercept_marks,
+                "clearances": clearances, "score_involvements": score_involvements,
+                # Where he started the match (None for matches played before
+                # it was saved) and his listed position - for the lineups.
+                "slot": slot, "position": position,
             })
+            players[-1]["fantasy_points"] = fantasy_points_of(players[-1].get)
 
         return {
             "match_id": match_id, "season_id": season_id,
@@ -1168,6 +1186,9 @@ class MatchCommands(commands.Cog):
 
             next_event = events[i + 1]
             delay = _paced_delay(next_event.minute - event.minute, state.speed_seconds)
+            # A melee's reports post together, a beat apart, whatever the speed.
+            if next_event.melee_leader is not None and next_event.melee_leader in (event, event.melee_leader):
+                delay = MELEE_LINE_DELAY_SECONDS
             await self._wait_with_controls(state, delay)
             if state.abandon_requested:
                 return
@@ -1313,6 +1334,9 @@ class MatchCommands(commands.Cog):
 
             next_event = events[i + 1]
             delay = _paced_delay(next_event.minute - event.minute, state.speed_seconds)
+            # A melee's reports post together, a beat apart, whatever the speed.
+            if next_event.melee_leader is not None and next_event.melee_leader in (event, event.melee_leader):
+                delay = MELEE_LINE_DELAY_SECONDS
             await self._wait_with_controls(state, delay)
             if state.abandon_requested:
                 return
@@ -1866,8 +1890,10 @@ class MatchCommands(commands.Cog):
         view.message = panel_message
         _active_live_match = state
 
-        if force_note:
-            await interaction.followup.send(force_note.lstrip("\n"), ephemeral=True)
+        # Always answer - the command was deferred ("thinking..."), and that
+        # stays on screen until a follow-up replaces it.
+        await interaction.followup.send(
+            _live_match_started_message(control_channel, feed_channel) + force_note, ephemeral=True)
 
     async def _scratch_match_custom_teams(self, interaction, mode="batch", home_ground_advantage=False, force=None):
         """Entry point for /scratchmatch's custom_teams option -
@@ -1956,8 +1982,8 @@ class MatchCommands(commands.Cog):
                 view.message = panel_message
                 _active_live_match = state
 
-                if force_note:
-                    await interaction.followup.send(force_note.lstrip("\n"), ephemeral=True)
+                await interaction.followup.send(
+                    _live_match_started_message(control_channel, feed_channel) + force_note, ephemeral=True)
                 return
 
             result = simulate_match(
@@ -2163,11 +2189,13 @@ class MatchCommands(commands.Cog):
         is_finals_round = current_round > regular_rounds
 
         cursor = await db.execute(
-            """SELECT h.emoji_id, a.emoji_id, m.simulated, fb.slot_code, m.timeslot, m.match_name, m.ground
+            """SELECT h.emoji_id, a.emoji_id, m.simulated, fb.slot_code, m.timeslot, m.match_name,
+                      COALESCE(NULLIF(g.abbreviation, ''), m.ground)
                FROM matches m
                JOIN teams h ON m.home_team_id = h.team_id
                JOIN teams a ON m.away_team_id = a.team_id
                LEFT JOIN finals_bracket fb ON fb.match_id = m.match_id
+               LEFT JOIN grounds g ON g.name = m.ground COLLATE NOCASE
                WHERE m.season_id = ? AND m.round_number = ?
                ORDER BY m.match_id""",
             (season_id, current_round)
@@ -2216,23 +2244,17 @@ class MatchCommands(commands.Cog):
             color=discord.Color.blurple(),
         )
 
-    @app_commands.command(name="matchsimulation", description="[ADMIN] Announce lineups and simulate the current round's matches")
-    async def match_simulation(self, interaction: discord.Interaction):
-        if not await self.is_admin(interaction):
-            await interaction.response.send_message(
-                "❌ You need admin permissions to use this command.",
-                ephemeral=True
-            )
-            return
-
+    async def build_match_simulation_panel(self, menu=None):
+        """(embed, MatchSimulationView) for the active season's current
+        round, or None with no active season. menu: the /adminmenu this
+        panel is shown inside, if any (see MatchSimulationView)."""
         async with aiosqlite.connect(DB_PATH) as db:
             cursor = await db.execute(
                 "SELECT season_id, season_number, current_round, lineups_locked, regular_rounds FROM seasons WHERE status = 'active' LIMIT 1"
             )
             season = await cursor.fetchone()
             if not season:
-                await interaction.response.send_message("❌ No active season!", ephemeral=True)
-                return
+                return None
             season_id, season_number, current_round, lineups_locked, regular_rounds = season
 
             embed = await self._build_match_simulation_embed(db, season_id, season_number, current_round, lineups_locked)
@@ -2246,7 +2268,24 @@ class MatchCommands(commands.Cog):
             round_fully_simulated = total_matches > 0 and simulated_matches == total_matches
 
         is_finals_round = current_round > regular_rounds
-        view = MatchSimulationView(self, season_id, season_number, current_round, lineups_locked, round_fully_simulated, is_finals_round)
+        view = MatchSimulationView(self, season_id, season_number, current_round, lineups_locked,
+                                   round_fully_simulated, is_finals_round, menu=menu)
+        return embed, view
+
+    @app_commands.command(name="matchsimulation", description="[ADMIN] Announce lineups and simulate the current round's matches")
+    async def match_simulation(self, interaction: discord.Interaction):
+        if not await self.is_admin(interaction):
+            await interaction.response.send_message(
+                "❌ You need admin permissions to use this command.",
+                ephemeral=True
+            )
+            return
+
+        panel = await self.build_match_simulation_panel()
+        if panel is None:
+            await interaction.response.send_message("❌ No active season!", ephemeral=True)
+            return
+        embed, view = panel
         # Deliberately NOT ephemeral, and self.message is fetched as a
         # plain channel Message (NOT interaction.original_response()) -
         # this panel can legitimately stay open a long time (waiting on
@@ -2277,6 +2316,19 @@ class MatchCommands(commands.Cog):
                 return
             season_id, season_number, _current_round = season
 
+            # In the offseason, open on the coming season instead once its
+            # fixture is out (the season just finished is still in the
+            # season dropdown).
+            cursor = await db.execute(
+                """SELECT n.season_id, n.season_number FROM seasons s
+                   JOIN seasons n ON n.season_number = s.season_number + 1
+                   WHERE s.season_id = ? AND s.status = 'offseason'
+                     AND EXISTS (SELECT 1 FROM matches m WHERE m.season_id = n.season_id)""",
+                (season_id,))
+            next_season = await cursor.fetchone()
+            if next_season:
+                season_id, season_number = next_season
+
             view = await build_match_centre_view(self, db, season_id, season_number)
             if view is None:
                 await interaction.response.send_message(
@@ -2293,9 +2345,18 @@ class MatchSimulationView(discord.ui.View):
     fixture with buttons to announce lineups and simulate matches. Not a
     persistently-synced panel like the live match control panel; each
     action refreshes THIS message in place, but the admin re-runs
-    /matchsimulation for a fresh snapshot after leaving and coming back."""
-    def __init__(self, cog, season_id, season_number, current_round, lineups_locked, round_fully_simulated=False, is_finals_round=False):
-        super().__init__(timeout=600)
+    /matchsimulation for a fresh snapshot after leaving and coming back.
+
+    Inside /adminmenu (menu set) it's the menu's own private message instead,
+    with Main Menu and Refresh buttons. A private message can only be edited
+    through an interaction's token (15 minutes), so panel_interaction keeps
+    the latest one whose response is the panel - each button that updates
+    the panel in place takes over as it (see _adopt)."""
+    def __init__(self, cog, season_id, season_number, current_round, lineups_locked, round_fully_simulated=False,
+                 is_finals_round=False, menu=None):
+        super().__init__(timeout=1800 if menu else 600)
+        self.menu = menu
+        self.panel_interaction = None
         self.cog = cog
         self.season_id = season_id
         self.season_number = season_number
@@ -2305,6 +2366,44 @@ class MatchSimulationView(discord.ui.View):
         self.is_finals_round = is_finals_round
         self.message = None  # set by /matchsimulation right after posting
         self._refresh_button_states()
+        if menu is not None:
+            set_round = discord.ui.Button(label="⏭️ Set Round", style=discord.ButtonStyle.secondary, row=1)
+            set_round.callback = self._set_round_clicked
+            self.add_item(set_round)
+            back = discord.ui.Button(label="◀ Main Menu", style=discord.ButtonStyle.secondary, row=1)
+            back.callback = self._back_to_menu
+            self.add_item(back)
+            refresh = discord.ui.Button(label="🔄 Refresh", style=discord.ButtonStyle.secondary, row=1)
+            refresh.callback = self._refresh_clicked
+            self.add_item(refresh)
+
+    async def _set_round_clicked(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(_SetRoundModal(self))
+
+    def _adopt(self, interaction):
+        """In /adminmenu: this (deferred) button press's response is the
+        panel, so later refreshes edit through its fresher token."""
+        if self.message is None:
+            self.panel_interaction = interaction
+
+    async def _edit_panel(self, **kwargs):
+        if self.message is not None:
+            await self.message.edit(**kwargs)
+        elif self.panel_interaction is not None:
+            try:
+                await self.panel_interaction.edit_original_response(**kwargs)
+            except discord.HTTPException:
+                pass  # too old to edit - Refresh brings it back up to date
+
+    async def _back_to_menu(self, interaction: discord.Interaction):
+        self.stop()
+        self.menu.section = None
+        await self.menu._reload(interaction)
+
+    async def _refresh_clicked(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+        self._adopt(interaction)
+        await self._refresh_panel()
 
     def _refresh_button_states(self):
         self.announce_lineups_button.disabled = self.lineups_locked
@@ -2325,7 +2424,7 @@ class MatchSimulationView(discord.ui.View):
         refresh - the Sim Single Match flow's later interactions belong to
         separate follow-up messages, not the panel itself). Used after any
         action so the admin sees the result without re-running the command."""
-        if self.message is None:
+        if self.message is None and self.panel_interaction is None:
             return
         async with aiosqlite.connect(DB_PATH) as db:
             cursor = await db.execute(
@@ -2349,7 +2448,7 @@ class MatchSimulationView(discord.ui.View):
                 db, self.season_id, self.season_number, self.current_round, self.lineups_locked
             )
         self._refresh_button_states()
-        await self.message.edit(embed=embed, view=self)
+        await self._edit_panel(embed=embed, view=self)
 
     @discord.ui.button(label="Announce Lineups", style=discord.ButtonStyle.primary, row=0)
     async def announce_lineups_button(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -2361,10 +2460,9 @@ class MatchSimulationView(discord.ui.View):
         # end re-derives the real disabled state either way (still correctly
         # re-enabled if lineups remain unlocked, e.g. some teams were missing).
         button.disabled = True
-        if self.message is not None:
-            await self.message.edit(view=self)
-
         await interaction.response.defer(ephemeral=True)
+        self._adopt(interaction)
+        await self._edit_panel(view=self)
         season_cog = self.cog.bot.get_cog('SeasonCommands')
         async with aiosqlite.connect(DB_PATH) as db:
             result = await season_cog._try_announce_lineups(db)
@@ -2386,6 +2484,7 @@ class MatchSimulationView(discord.ui.View):
     @discord.ui.button(label="Sim Full Round", style=discord.ButtonStyle.success, row=0)
     async def sim_full_round_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer(ephemeral=True)
+        self._adopt(interaction)
 
         async with aiosqlite.connect(DB_PATH) as db:
             cursor = await db.execute(
@@ -2415,8 +2514,7 @@ class MatchSimulationView(discord.ui.View):
         # background task re-derives the real state after each match anyway.
         self.sim_full_round_button.disabled = True
         self.sim_single_match_button.disabled = True
-        if self.message is not None:
-            await self.message.edit(view=self)
+        await self._edit_panel(view=self)
 
         pacing_desc = "all at once" if delay_seconds == 0 else f"one at a time, ~{delay_seconds}s apart"
         await interaction.followup.send(
@@ -2462,15 +2560,36 @@ class MatchSimulationView(discord.ui.View):
         # the real disabled state either way, same pattern as
         # announce_lineups_button/sim_full_round_button above.
         button.disabled = True
-        if self.message is not None:
-            await self.message.edit(view=self)
-
         await interaction.response.defer(ephemeral=True)
+        self._adopt(interaction)
+        await self._edit_panel(view=self)
         season_cog = self.cog.bot.get_cog('SeasonCommands')
         async with aiosqlite.connect(DB_PATH) as db:
             response = await season_cog.advance_to_next_round(db)
         await interaction.followup.send(response, ephemeral=True)
         await self._refresh_panel()
+
+
+class _SetRoundModal(discord.ui.Modal):
+    """The Match Simulation panel's Set Round: skips the season to a round
+    (/setround's own code), then refreshes the panel."""
+
+    def __init__(self, panel_view):
+        super().__init__(title="Set Round")
+        self.panel_view = panel_view
+        self.round_number = discord.ui.TextInput(label="Round number to skip to",
+                                                 default=str(panel_view.current_round), max_length=3)
+        self.add_item(self.round_number)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        try:
+            round_number = int(self.round_number.value.strip())
+        except ValueError:
+            await interaction.response.send_message("❌ The round must be a whole number.", ephemeral=True)
+            return
+        from commands.admin_menu_commands import run_command
+        await run_command(interaction, "setround", round_number=round_number)
+        await self.panel_view._refresh_panel()
 
 
 class MatchPickView(discord.ui.View):
@@ -2632,7 +2751,7 @@ async def build_match_centre_view(cog, db, season_id, season_number, open_on_rou
             default_round = available_rounds[0]
 
     view = MatchCentreView(cog, season_id, season_number, regular_rounds, available_rounds, default_round)
-    view.seasons = await fetch_stat_seasons(db)
+    view.seasons = await fetch_stat_seasons(db, include_future=True)
     await view.refresh(db)
     # Build the components here too, so the returned view is renderable as-is.
     # Callers that only stash it as a "back" target (the round summary's
@@ -2659,39 +2778,10 @@ class MatchCentreView(discord.ui.View):
         self.regular_rounds = regular_rounds
         self.available_rounds = available_rounds  # every round_number with a fixture so far
         self.current_round = current_round
-        # Which page of available_rounds the round dropdown offers. Discord's
-        # Select caps at ROUND_WINDOW_SIZE options, so when a season has more
-        # rounds than that the dropdown pages (standard page buttons -
-        # utils.add_page_buttons) instead of the extra rounds being dropped:
-        # rounds 1-14 on "Earlier Rounds", the rest on "Later Rounds" (see
-        # _round_page_slices). Opens on the page holding the current round.
-        self.round_page = self._page_for(current_round)
         self.message = None
         self.matches = []  # (match_id, home_team_id, home_name, home_emoji_id, away_team_id, away_name, away_emoji_id, simulated, home_score, away_score, match_name, ground)
         self.all_teams = None  # [(team_id, team_name, emoji_id)] for the team dropdown - loaded by refresh()
         self.seasons = []  # fetch_stat_seasons rows, for the season dropdown - set by build_match_centre_view
-
-    def _round_page_slices(self):
-        """available_rounds split into the round dropdown's pages: all on one
-        page if they fit, else the first EARLIER_ROUNDS_PAGE_SIZE, then the
-        rest (in pages of ROUND_WINDOW_SIZE, should a season ever be long
-        enough to need more than two)."""
-        rounds = self.available_rounds
-        if len(rounds) <= ROUND_WINDOW_SIZE:
-            return [rounds]
-        rest = rounds[EARLIER_ROUNDS_PAGE_SIZE:]
-        return [rounds[:EARLIER_ROUNDS_PAGE_SIZE]] + [
-            rest[i:i + ROUND_WINDOW_SIZE] for i in range(0, len(rest), ROUND_WINDOW_SIZE)]
-
-    def _page_for(self, round_number):
-        """The round dropdown page holding `round_number` (0 if absent)."""
-        return next((i for i, page in enumerate(self._round_page_slices()) if round_number in page), 0)
-
-    def _round_pages(self):
-        return len(self._round_page_slices())
-
-    def _visible_rounds(self):
-        return self._round_page_slices()[self.round_page]
 
     async def refresh(self, db):
         """Re-populates self.matches for self.current_round - called after
@@ -2699,10 +2789,11 @@ class MatchCentreView(discord.ui.View):
         cursor = await db.execute(
             """SELECT m.match_id, h.team_id, h.team_name, h.emoji_id,
                       a.team_id, a.team_name, a.emoji_id, m.simulated, m.home_score, m.away_score,
-                      m.match_name, m.ground
+                      m.match_name, COALESCE(NULLIF(g.abbreviation, ''), m.ground)
                FROM matches m
                JOIN teams h ON m.home_team_id = h.team_id
                JOIN teams a ON m.away_team_id = a.team_id
+               LEFT JOIN grounds g ON g.name = m.ground COLLATE NOCASE
                WHERE m.season_id = ? AND m.round_number = ?
                ORDER BY m.match_id""",
             (self.season_id, self.current_round)
@@ -2712,36 +2803,25 @@ class MatchCentreView(discord.ui.View):
             self.all_teams = await fetch_teams_for_dropdown(db)
 
     def update_components(self):
-        from commands.season_commands import get_round_name
-
         self.clear_items()
 
-        visible_rounds = self._visible_rounds()
-        round_options = [
-            discord.SelectOption(
-                label=get_round_name(r, self.regular_rounds),
-                value=str(r),
-                default=(r == self.current_round),
-            )
-            for r in visible_rounds
-        ]
-        # Rows: the round-window page buttons and Share at the top, then the
-        # round dropdown, the match dropdown, the team filter - picking a
-        # team opens that team's whole-season fixture (_TeamMatchesView) -
-        # and the season dropdown at the bottom.
-        self.add_item(_RoundSelect(self, round_options))
+        # Rows: the match dropdown at the top, then ◀ Round N/M ▶, Go to
+        # Round... and Share, the team filter - picking a team opens that
+        # team's whole-season fixture (_TeamMatchesView) - and the season
+        # dropdown.
         if self.matches:
             self.add_item(_MatchCentreSelect(self))
+        rounds = self.available_rounds
+        page = rounds.index(self.current_round) if self.current_round in rounds else 0
+        add_page_buttons(self, page, len(rounds), self._go_to_round_page, row=1, count_label="Round")
+        go_to = discord.ui.Button(label="Go to Round...", style=discord.ButtonStyle.secondary, row=1)
+        go_to.callback = self._go_to_round
+        self.add_item(go_to)
+        add_share_button(self, row=1)
         if self.all_teams:
             self.add_item(_MainMenuTeamSelect(self))
         add_season_select(self, self.seasons, self.season_id, self.season_number,
-                          self._switch_season, row=4)
-
-        # Only when there are rounds beyond one dropdown's worth - with 25
-        # rounds or fewer it holds them all (add_page_buttons adds nothing).
-        add_page_buttons(self, self.round_page, self._round_pages(), self._go_to_round_page, row=0,
-                         prev_label="◀ Earlier Rounds", next_label="Later Rounds ▶", count_label=None)
-        add_share_button(self, row=0)
+                          self._switch_season, row=3)
 
     def create_embed(self):
         from commands.season_commands import get_round_name
@@ -2788,12 +2868,13 @@ class MatchCentreView(discord.ui.View):
         await interaction.response.edit_message(content=None, embed=view.create_embed(), view=view)
 
     async def _go_to_round_page(self, interaction: discord.Interaction, page):
-        """Pages the round dropdown. The SELECTED round doesn't change - only
-        which rounds are offered - so the fixture on screen stays put and no
-        re-query is needed."""
-        self.round_page = page
-        self.update_components()
-        await interaction.response.edit_message(embed=self.create_embed(), view=self)
+        """◀ / ▶ - the previous or next round with a fixture."""
+        self.current_round = self.available_rounds[page]
+        async with aiosqlite.connect(DB_PATH) as db:
+            await self._apply_and_render(interaction, db)
+
+    async def _go_to_round(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(_GoToRoundModal(self))
 
 
 
@@ -2802,7 +2883,7 @@ class _MainMenuTeamSelect(discord.ui.Select):
     def __init__(self, parent_view: MatchCentreView):
         self.parent_view = parent_view
         options = build_team_options(parent_view.cog.bot, parent_view.all_teams)
-        super().__init__(placeholder="Filter by team", options=options, row=3)
+        super().__init__(placeholder="Filter by team", options=options, row=2)
 
     async def callback(self, interaction: discord.Interaction):
         team_id = int(self.values[0])
@@ -2814,15 +2895,30 @@ class _MainMenuTeamSelect(discord.ui.Select):
         await interaction.response.edit_message(content=None, embed=team_view.create_embed(), view=team_view)
 
 
-class _RoundSelect(discord.ui.Select):
-    def __init__(self, parent_view: MatchCentreView, options):
+class _GoToRoundModal(discord.ui.Modal):
+    """Match Centre's Go to Round...: a round number, or a finals week's
+    abbreviation (WC, QE, SF, PF, GF - see season_commands.parse_round_input)."""
+    def __init__(self, parent_view: MatchCentreView):
+        from commands.season_commands import ROUND_INPUT_LABEL, round_input_text
+        super().__init__(title="Go to Round")
         self.parent_view = parent_view
-        super().__init__(placeholder="Select a round...", options=options, row=1)
+        self.round = discord.ui.TextInput(
+            label=ROUND_INPUT_LABEL, max_length=30,
+            default=round_input_text(parent_view.current_round, parent_view.regular_rounds))
+        self.add_item(self.round)
 
-    async def callback(self, interaction: discord.Interaction):
-        self.parent_view.current_round = int(self.values[0])
+    async def on_submit(self, interaction: discord.Interaction):
+        from commands.season_commands import parse_round_input
+        view = self.parent_view
+        text = self.round.value.strip()
+        target = parse_round_input(text, view.regular_rounds)
+        if target not in view.available_rounds:
+            await interaction.response.send_message(
+                f"❌ Season {view.season_number} has no fixture for \"{text}\".", ephemeral=True)
+            return
+        view.current_round = target
         async with aiosqlite.connect(DB_PATH) as db:
-            await self.parent_view._apply_and_render(interaction, db)
+            await view._apply_and_render(interaction, db)
 
 
 class _MatchCentreSelect(discord.ui.Select):
@@ -2839,7 +2935,7 @@ class _MatchCentreSelect(discord.ui.Select):
             if match_name:
                 label += f" · {match_name}"
             options.append(discord.SelectOption(label=label[:100], value=str(match_id)))
-        super().__init__(placeholder="Select match", options=options[:25], row=2)
+        super().__init__(placeholder="Select match", options=options[:25], row=0)
 
     async def callback(self, interaction: discord.Interaction):
         match_id = int(self.values[0])
@@ -2902,11 +2998,12 @@ class _TeamMatchesView(discord.ui.View):
         cursor = await db.execute(
             """SELECT m.match_id, m.round_number, h.team_id, h.team_name, h.emoji_id,
                       a.team_id, a.team_name, a.emoji_id, m.simulated, m.home_score, m.away_score,
-                      m.match_name, m.ground, fb.slot_code
+                      m.match_name, COALESCE(NULLIF(g.abbreviation, ''), m.ground), fb.slot_code
                FROM matches m
                JOIN teams h ON m.home_team_id = h.team_id
                JOIN teams a ON m.away_team_id = a.team_id
                LEFT JOIN finals_bracket fb ON fb.match_id = m.match_id
+               LEFT JOIN grounds g ON g.name = m.ground COLLATE NOCASE
                WHERE m.season_id = ? AND (m.home_team_id = ? OR m.away_team_id = ?)
                ORDER BY m.round_number""",
             (self.season_id, self.team_id, self.team_id)
@@ -3055,8 +3152,8 @@ class _BackToListView(discord.ui.View):
 
 class _MatchStatsView(discord.ui.View):
     """A completed match's stats - both teams combined into one list,
-    sorted by whichever single stat is currently selected (default Goals),
-    paginated BOX_SCORE_PLAYERS_PER_PAGE at a time. `data` is
+    every player's full stat line, in the "Sort by" dropdown's order
+    (default Goals), paginated BOX_SCORE_PLAYERS_PER_PAGE at a time. `data` is
     MatchCommands._fetch_box_score_data's return value, fetched once and
     held here - switching stats or pages just re-sorts/re-renders in
     memory, no re-query needed. parent_view is whichever fixture view this
@@ -3080,19 +3177,18 @@ class _MatchStatsView(discord.ui.View):
         return max(1, -(-count // BOX_SCORE_PLAYERS_PER_PAGE))
 
     def update_components(self):
-        # Rows: page buttons at the top, then the stat buttons, Main menu,
-        # and the player dropdown.
+        # Rows: page buttons at the top, then the Sort by dropdown, Main
+        # menu and Share, and the player dropdown.
         self.clear_items()
         add_page_buttons(self, self.page, self._total_pages(), self._go_to_page, row=0)
 
-        for index, (stat_key, label) in enumerate(STAT_LABELS.items()):
-            button = discord.ui.Button(
-                label=label,
-                style=discord.ButtonStyle.success if stat_key == self.selected_stat else discord.ButtonStyle.secondary,
-                row=1 if index < 5 else 2,  # five to a row
-            )
-            button.callback = self._make_stat_callback(stat_key)
-            self.add_item(button)
+        sort_select = discord.ui.Select(
+            placeholder="Sort by...", row=1,
+            options=[discord.SelectOption(label=f"Sort by: {label}", value=key, default=key == self.selected_stat)
+                     for key, label in BOX_SCORE_SORT_LABELS.items()],
+        )
+        sort_select.callback = self._make_sort_callback(sort_select)
+        self.add_item(sort_select)
 
         # No parent means there's nowhere to go back TO (the match's season
         # or fixture couldn't be resolved), so the button is left off rather
@@ -3101,10 +3197,13 @@ class _MatchStatsView(discord.ui.View):
             back_button = discord.ui.Button(label="Main menu", style=discord.ButtonStyle.secondary, row=2)
             back_button.callback = self._back
             self.add_item(back_button)
+        lineups_button = discord.ui.Button(label="📋 View Lineups", style=discord.ButtonStyle.primary, row=2)
+        lineups_button.callback = self._lineups
+        self.add_item(lineups_button)
         add_share_button(self, row=2)
 
         # The players on this page, in the same order as the embed lists
-        # them, opening that player's full line for the game. Older data
+        # them, opening that player's profile. Older data
         # without player ids (pre-dates this) gets no dropdown.
         ranked = _rank_box_score_players(self.data, self.selected_stat)
         start = self.page * BOX_SCORE_PLAYERS_PER_PAGE
@@ -3112,9 +3211,9 @@ class _MatchStatsView(discord.ui.View):
         if page_players:
             self.add_item(_MatchPlayerSelect(self, page_players))
 
-    def _make_stat_callback(self, stat_key):
+    def _make_sort_callback(self, select):
         async def callback(interaction: discord.Interaction):
-            self.selected_stat = stat_key
+            self.selected_stat = select.values[0]
             self.page = 0
             self.update_components()
             await interaction.response.edit_message(embed=self.create_embed(), view=self)
@@ -3130,18 +3229,89 @@ class _MatchStatsView(discord.ui.View):
             content=None, embed=self.parent_view.create_embed(), view=self.parent_view
         )
 
+    async def _lineups(self, interaction: discord.Interaction):
+        view = _MatchLineupView(self, self.data["home_team_id"])
+        await interaction.response.edit_message(content=None, embed=view.create_embed(), view=view)
 
-def player_game_line(p):
-    """One player's whole stat line for a game, as (label, value) pairs."""
-    return [("Disposals", p["disposals"]), ("Goals", p["goals"]), ("Behinds", p["behinds"]),
-            ("Marks", p["marks"]), ("Tackles", p["tackles"]), ("Spoils", p["spoils"]),
-            ("Hitouts", p["hitouts"])]
+
+class _MatchLineupView(discord.ui.View):
+    """One team's lineup for a completed match, opened from the match
+    stats screen's View Lineups button (home team first): the slots each
+    player started the match in, laid out like /teamlineup
+    (build_lineup_field_text). A button switches to the other team; Back
+    returns to the match stats, on the same page and sort.
+
+    Matches played before starting slots were saved have none, so those
+    list the 23 who played by their listed position instead."""
+
+    def __init__(self, stats_view, team_id):
+        super().__init__(timeout=1800)
+        self.stats_view = stats_view
+        self.team_id = team_id
+        data = stats_view.data
+        other_id = data["away_team_id"] if team_id == data["home_team_id"] else data["home_team_id"]
+        other_name, other_emoji = self._team(other_id)
+        switch = discord.ui.Button(label=f"View {other_name}", style=discord.ButtonStyle.primary)
+        if other_emoji:
+            try:
+                switch.emoji = discord.PartialEmoji.from_str(other_emoji.strip())
+            except Exception:
+                pass
+        switch.callback = self._make_switch(other_id)
+        self.add_item(switch)
+        back = discord.ui.Button(label="◀ Back to Match Stats", style=discord.ButtonStyle.secondary)
+        back.callback = self._back
+        self.add_item(back)
+        add_share_button(self)
+
+    def _team(self, team_id):
+        data = self.stats_view.data
+        side = "home" if team_id == data["home_team_id"] else "away"
+        return data[f"{side}_name"], data[f"{side}_emoji"]
+
+    def create_embed(self):
+        from commands.season_commands import get_round_name
+        from commands.lineup_commands import build_lineup_field_text
+        data = self.stats_view.data
+        name, emoji = self._team(self.team_id)
+        players = [p for p in data["players"] if p["team_id"] == self.team_id]
+        round_line = f"{get_round_name(data['round_number'], data['regular_rounds'])}, Season {data['season_number']}"
+        result_line = format_match_result_line(
+            data["home_emoji"], data["away_emoji"],
+            data["home_goals"], data["home_behinds"], data["away_goals"], data["away_behinds"],
+        )
+        embed = discord.Embed(title=f"{emoji}{name} - Lineup", description=f"{round_line}\n{result_line}",
+                              color=discord.Color.green())
+        if players and all(p.get("slot") for p in players):
+            lineup = {p["slot"]: {"player_id": p["player_id"], "name": p["name"], "pos": p["position"],
+                                  "rating": p["ovr"]} for p in players}
+            embed.add_field(name="\u200b", value=build_lineup_field_text(lineup), inline=False)
+        else:
+            by_position = {}
+            for p in sorted(players, key=lambda p: -p["ovr"]):
+                by_position.setdefault(p["position"], []).append(f"{p['name']} ({p['ovr']})")
+            order = ["KEY DEF", "GEN DEF", "RUCK-DEF", "SWINGMAN", "DEF-MID", "UTILITY", "MID", "RUCK",
+                     "MID-FWD", "RUCK-FWD", "GEN FWD", "KEY FWD"]
+            text = "\n".join(f"**{position}:** {', '.join(names)}" for position, names in
+                             sorted(by_position.items(), key=lambda item: order.index(item[0]) if item[0] in order else 99))
+            embed.add_field(name="\u200b", value=text[:1024] or "No players.", inline=False)
+            embed.set_footer(text="Starting positions weren't saved for this match - players grouped by listed position.")
+        return embed
+
+    def _make_switch(self, team_id):
+        async def callback(interaction: discord.Interaction):
+            view = _MatchLineupView(self.stats_view, team_id)
+            await interaction.response.edit_message(content=None, embed=view.create_embed(), view=view)
+        return callback
+
+    async def _back(self, interaction: discord.Interaction):
+        await interaction.response.edit_message(
+            content=None, embed=self.stats_view.create_embed(), view=self.stats_view)
 
 
 class _MatchPlayerSelect(discord.ui.Select):
     """The players on the match stats screen's current page, in the order
-    the embed shows them - picking one shows their full line for that game
-    (_PlayerGameView)."""
+    the embed shows them - picking one opens their player profile."""
 
     def __init__(self, stats_view, players):
         self.stats_view = stats_view
@@ -3152,62 +3322,21 @@ class _MatchPlayerSelect(discord.ui.Select):
             )
             for p in players[:25]
         ]
-        super().__init__(placeholder="View a player's stats for this match...", options=options, row=3)
+        super().__init__(placeholder="View a player's profile...", options=options, row=3)
 
     async def callback(self, interaction: discord.Interaction):
-        player = next(p for p in self.stats_view.data["players"] if str(p.get("player_id")) == self.values[0])
-        view = _PlayerGameView(self.stats_view, player)
-        await interaction.response.edit_message(content=None, embed=view.create_embed(), view=view)
-
-
-class _PlayerGameView(discord.ui.View):
-    """One player's full stat line for one game, opened from the match
-    stats screen's player dropdowns. Links back to the match stats, and on
-    to the player's profile (player_commands.PlayerProfileView)."""
-
-    def __init__(self, stats_view, player):
-        super().__init__(timeout=1800)
-        self.stats_view = stats_view
-        self.player = player
-        back = discord.ui.Button(label="◀ Back to Match Stats", style=discord.ButtonStyle.secondary)
-        back.callback = self._back
-        self.add_item(back)
-        profile = discord.ui.Button(label="👤 View Player Profile", style=discord.ButtonStyle.primary)
-        profile.callback = self._profile
-        self.add_item(profile)
-        add_share_button(self)
-
-    def create_embed(self):
-        from commands.season_commands import get_round_name
-        data, p = self.stats_view.data, self.player
-        home_score = data["home_goals"] * 6 + data["home_behinds"]
-        away_score = data["away_goals"] * 6 + data["away_behinds"]
-        embed = discord.Embed(
-            title=f"{p['emoji']}{p['name']} ({p['ovr']})",
-            description=(f"{get_round_name(data['round_number'], data['regular_rounds'])}, Season {data['season_number']}\n"
-                         f"{data['home_emoji']}{home_score} - {away_score} {data['away_emoji']}"),
-            color=discord.Color.blurple(),
-        )
-        embed.add_field(name="Stats", value="\n".join(f"{label}: **{value}**" for label, value in player_game_line(p)),
-                        inline=False)
-        return embed
-
-    async def _back(self, interaction: discord.Interaction):
-        await interaction.response.edit_message(
-            content=None, embed=self.stats_view.create_embed(), view=self.stats_view)
-
-    async def _profile(self, interaction: discord.Interaction):
         """The player's profile, for the season this match was in - its own
-        View Per-Match Stats button goes on from there. Back returns here."""
+        View Per-Match Stats button goes on from there. Back returns to the
+        match stats, on the same page and sort."""
         from commands.player_commands import fetch_player_profile_data, PlayerProfileView
         player_cog = interaction.client.get_cog('PlayerCommands')
         async with aiosqlite.connect(DB_PATH) as db:
-            data = await fetch_player_profile_data(db, self.player["player_id"], self.stats_view.data["season_id"])
+            data = await fetch_player_profile_data(db, int(self.values[0]), self.stats_view.data["season_id"])
         if data is None or player_cog is None:
             await interaction.response.send_message("❌ That player's profile isn't available.", ephemeral=True)
             return
         view = PlayerProfileView(player_cog, data, self.stats_view.data["season_number"],
-                                 back_view=self, back_embed=self.create_embed())
+                                 back_view=self.stats_view, back_embed=self.stats_view.create_embed())
         await interaction.response.edit_message(content=None, embed=view.create_embed(), view=view)
 
 

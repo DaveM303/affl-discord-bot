@@ -7,8 +7,10 @@ tuples) and the league's current average OVR, then call simulate_match().
 See the "Match Simulation Engine" design doc for the full model rationale.
 """
 
+import bisect
 import math
 import random
+import statistics
 
 # ---------------------------------------------------------------------------
 # Lineup slot -> strength group
@@ -363,6 +365,12 @@ DISPOSAL_TIER_WEIGHT = {
 # for a player whose resolved group IS midfield/ruck this match, so a
 # UTILITY parked in defense or attack still gets the low tier.
 DISPOSAL_HIGH_TIER_POSITIONS = {"MID", "DEF-MID", "MID-FWD", "UTILITY"}
+
+# Wingers see less of the ball than inside midfielders (centre, rover,
+# ruck-rover) - a player at LW/RW takes this share of the disposals he'd get
+# on the inside. The team's total is unchanged; it just shifts inside.
+WING_SLOTS = {"LW", "RW"}
+WING_DISPOSAL_WEIGHT = 0.90
 DISPOSAL_MID_TIER_POSITIONS = {"RUCK", "RUCK-FWD", "RUCK-DEF"}
 
 
@@ -556,9 +564,134 @@ def spoil_weight(player):
 
 HITOUT_RUCK_POSITIONS = {"RUCK", "RUCK-FWD", "RUCK-DEF"}
 
-BASE_HITOUTS = 25  # league-average ruck hitouts per match - real rucks range ~21-34
-HITOUT_OVR_SENSITIVITY_ABOVE_AVG = 1.2
-HITOUT_OVR_SENSITIVITY_BELOW_AVG = 0.65
+# A match has RUCK_CONTESTS_PER_MATCH ruck contests (real AFL: ~70-75), each
+# one ruck from each team head to head, the winner taking the hitout. Each
+# team sends its main ruck (whoever plays the R slot) MAIN_RUCK_ATTENDANCE
+# of the time and its backup ruck the rest (see _ruck_pair); a team with no
+# backup sends its main ruck every time. Who wins comes down to the two
+# rucks' effective OVR (out-of-position penalties included) -
+# RUCK_CONTEST_OVR_SCALE OVR points apart is roughly a 73/27 split.
+RUCK_CONTESTS_PER_MATCH = 72.5
+RUCK_CONTESTS_SPREAD = 1.5  # std deviation, so nearly every match lands in 70-75
+MAIN_RUCK_ATTENDANCE = 0.75
+RUCK_CONTEST_OVR_SCALE = 10.0
+
+
+# ---------------------------------------------------------------------------
+# Rebound 50s, intercept marks, clearances and score involvements - "role
+# stats", driven almost entirely by WHERE a player lines up (see
+# role_stat_class) and, for some roles, his rating.
+# ---------------------------------------------------------------------------
+
+ROLE_STATS = ("rebound_50s", "intercept_marks", "clearances", "score_involvements")
+
+# Each role's (worst, best) average per game: "worst" is the lowest-rated
+# regular (league average OVR minus ROLE_STAT_WORST_BELOW_AVG, ~82 today),
+# "best" the top 5-10 in the competition at that role (league average plus
+# ROLE_STAT_BEST_ABOVE_AVG[role]). In between the average rises in a
+# straight line with effective OVR; past either end it keeps going a little
+# (ROLE_STAT_T_MIN/MAX), so a 99 edges past "best". Equal worst and best =
+# rating makes no difference. Anchored to the league average so the scale
+# moves with the league as ratings drift.
+ROLE_STAT_TARGETS = {
+    "rebound_50s": {
+        "half-back flank": (2.0, 6.0),
+        "key defender": (1.75, 4.5),
+        "back pocket": (1.75, 4.5),
+        "wing": (2.2, 2.8),
+        "inside mid": (1.2, 1.8),
+        "ruck": (0.6, 0.9),
+        "general forward": (0.15, 0.15),
+        "key forward": (0.15, 0.15),
+    },
+    "intercept_marks": {
+        "key defender": (1.25, 3.25),
+        "back pocket": (0.5, 1.75),
+        "half-back flank": (0.15, 1.15),
+        "wing": (0.25, 0.25),
+        "inside mid": (0.25, 0.25),
+        "ruck": (0.6, 1.3),
+        "general forward": (0.05, 0.05),
+        "key forward": (0.1, 0.1),
+    },
+    "clearances": {
+        "inside mid": (2.75, 7.0),
+        "ruck": (2.75, 5.75),
+        "wing": (0.7, 1.7),
+        "half-back flank": (0.15, 0.15),
+        "key defender": (0.15, 0.15),
+        "back pocket": (0.15, 0.15),
+        "general forward": (0.15, 0.15),
+        "key forward": (0.15, 0.15),
+    },
+    # Score involvements are shared out of a team total (see
+    # SCORE_INVOLVEMENTS_PER_SCORE), which evens players out a little - so
+    # these are set a touch wider than the targets (mids ~3 -> ~8, gen fwds
+    # ~3 -> ~7, key fwds ~3.25 -> ~6.75, rucks ~3 -> ~6.25, HBFs ~2.25 -> ~5.5,
+    # key defenders/back pockets ~1.75 -> ~3.25), which is where they land.
+    "score_involvements": {
+        "inside mid": (2.0, 8.6),
+        "wing": (2.0, 8.6),
+        "general forward": (2.0, 7.8),
+        "ruck": (2.0, 6.7),
+        "key forward": (2.6, 6.8),
+        "half-back flank": (1.9, 5.9),
+        "key defender": (1.5, 3.5),
+        "back pocket": (1.5, 3.5),
+    },
+}
+ROLE_STAT_WORST_BELOW_AVG = 8.0
+# Measured on real lineups: the top 5-10 inside mids are rated a couple of
+# points higher than the top 5-10 at any other role.
+ROLE_STAT_BEST_ABOVE_AVG = {
+    "inside mid": 7.5, "key forward": 6.0, "key defender": 5.0, "general forward": 5.0,
+    "half-back flank": 4.5, "ruck": 4.5, "wing": 3.5, "back pocket": 3.0,
+}
+ROLE_STAT_T_MIN = -0.25
+ROLE_STAT_T_MAX = 1.25
+
+# Game-to-game spread around the average, as variance / mean at the default
+# variance setting: 1 = a plain Poisson count; under 1 = steadier (a
+# binomial count), so big games stay rarer. Tuned so the highest single game
+# in a round / season lands near real-life figures (SI ~12 / 18, clearances
+# ~11 / 17, intercept marks ~7 / 9, rebound 50s ~10 / 13).
+ROLE_STAT_SPREAD = {"rebound_50s": 0.5, "intercept_marks": 1.0, "clearances": 0.1, "score_involvements": 0.0}
+# On top of that, each player's form for the day multiplies his average by
+# a lognormal factor with this spread (averaging 1) - the odd standout game,
+# which is what puts a season's best well clear of a typical round's best.
+ROLE_STAT_FORM_SD = {"rebound_50s": 0.15, "intercept_marks": 0.2, "clearances": 0.3, "score_involvements": 0.12}
+
+# The match around a player matters too, measured against an average team's
+# scoring shots (AVERAGE_SCORING_SHOTS): score involvements rise and fall
+# with his own team's scoring shots, rebound 50s and intercept marks with
+# the OPPOSITION's (more inside 50s to repel). Exponent 0 = no effect.
+AVERAGE_SCORING_SHOTS = 24.5
+ROLE_STAT_SCORING_EFFECT = {
+    "score_involvements": ("own", 0.0),  # set by the team's scores instead - see SCORE_INVOLVEMENTS_PER_SCORE
+    "rebound_50s": ("opponent", 0.6),
+    "intercept_marks": ("opponent", 0.3),
+    "clearances": ("own", 0.0),
+}
+
+# How closely each role stat follows the player's disposals that day (his
+# disposals over what was expected of him, to this power): a quiet game
+# means fewer clearances and score involvements, a big one more. 0 = none.
+ROLE_STAT_DISPOSAL_LINK = {"rebound_50s": 0.6, "intercept_marks": 0.0, "clearances": 0.8, "score_involvements": 0.8}
+# Ceiling on a player's combined form multiplier for a role stat (form for
+# the day x the disposal link), so two big boosts can't stack into a freak
+# game (a 30+ clearance game turned up without it).
+ROLE_STAT_MAX_FORM = 2.2
+
+# A team's score involvements come to this many for every time it hits the
+# scoreboard (goals and behinds, rushed included - real AFL: ~3-4; 4.4 keeps
+# the per-position averages on their targets), varying
+# by this much from match to match; the players' role averages only decide
+# how they're shared (see _allocate_score_involvements).
+SCORE_INVOLVEMENTS_PER_SCORE = 4.4
+SCORE_INVOLVEMENTS_TEAM_SPREAD = 0.06
+
+KEY_DEFENDER_POSITIONS = {"KEY DEF", "SWINGMAN", "RUCK-DEF"}
+KEY_FORWARD_POSITIONS = {"KEY FWD", "SWINGMAN", "RUCK-FWD"}
 
 
 # ---------------------------------------------------------------------------
@@ -643,12 +776,39 @@ DISPOSAL_OVR_EXPONENT = 4.6
 # match, so only the team total itself would vary and every individual
 # player's game-to-game range would look unrealistically narrow (e.g. a
 # 99-OVR mid landing on 29-31 disposals in literally every match).
-DISPOSAL_INDIVIDUAL_VARIANCE = 0.25  # produces a realistic per-player game-to-game
-                                       # spread - an elite (99 OVR) mid should have a
-                                       # genuine shot at a 40+ disposal game occasionally
-                                       # (~1 in 16 games at this value) without turning
-                                       # into a common occurrence, and without making
-                                       # very low games (sub-15) too frequent either
+# How much a player's disposals depend on how good his TEAMMATES are (see
+# _simulate_disposals): 1 = his share is purely relative to them, so a star
+# among weak teammates soaks up the ball they don't win; 0 = he gets what a
+# player of his rating and role gets anywhere, and the team's over/under
+# is shared out by role.
+DISPOSAL_TEAMMATE_EFFECT = 0.0
+
+# A key forward's disposals depend much less on his rating than everyone
+# else's (DISPOSAL_OVR_EXPONENT): an elite one is valued for goals and
+# contested marks, not getting the ball 25 times - measured on real lineups,
+# a 95+ key forward averages ~13-14 rather than ~17.
+KEY_FORWARD_DISPOSAL_OVR_EXPONENT = 1.6
+
+# Soft ceiling on one player's disposals in a game (see _simulate_disposals).
+DISPOSAL_CEILING_START = 38
+DISPOSAL_CEILING_SOFTNESS = 12
+
+# A good day's extra disposals (see _simulate_disposals): about this many
+# per standard deviation for a midfielder at the default variance setting.
+DISPOSAL_UPSIDE_DISPOSALS = 8.0
+# How hard a bad day cuts a player's share: his share is multiplied by
+# exp(z * spread * this), so a quiet game tapers off but never reaches zero -
+# under-5 games are rare and 0-disposal games all but impossible for a
+# player who's on the ground all game.
+DISPOSAL_BAD_DAY_STEEPNESS = 1.4
+DISPOSAL_INDIVIDUAL_VARIANCE = 0.55  # raised from 0.25, which made disposals too samey -
+                                       # an elite mid was almost never quiet and a
+                                       # lower-rated mid never hit 30. Measured on real
+                                       # lineups at 0.55: a 95+ inside mid has under 20
+                                       # disposals ~1 game in 6 (under 15 ~1 in 18), a
+                                       # mid rated 88 or under hits 30+ ~1 game in 80,
+                                       # and a match has ~1.9 30+ games. Averages are
+                                       # unchanged - this only widens each player's range.
 
 # Marks/tackles/spoils all follow the same shape as disposals: a base rate
 # for a league-average-OVR player, scaled by the stat's own per-position
@@ -735,7 +895,7 @@ def _enforce_minimum_event_gap(events, quarter_lengths):
     moment."""
     by_quarter = {}
     for event in events:
-        if event.after_siren:
+        if event.after_siren or event.melee_leader is not None:
             continue
         by_quarter.setdefault(event.quarter, []).append(event)
 
@@ -760,6 +920,12 @@ def _enforce_minimum_event_gap(events, quarter_lengths):
 
         for event in quarter_events:
             event.match_minute = sum(quarter_lengths[:quarter - 1]) + event.minute
+
+    # The rest of a melee shares its leader's moment.
+    for event in events:
+        if event.melee_leader is not None:
+            leader = event.melee_leader
+            event.quarter, event.minute, event.match_minute = leader.quarter, leader.minute, leader.match_minute
 
 
 def _enforce_minimum_event_gap_flat(events, period_length):
@@ -920,6 +1086,14 @@ REPORT_REASON_WEIGHTS = {
     "Tripping": 1, "Unsportsmanlike Conduct": 1, "Umpire Contact": 1,
 }
 
+# Melees (fights) - every player involved is reported for engaging in a
+# melee on the feed, but it never costs a suspension, so these reports
+# aren't saved (see MatchCommands._persist_match_result). Not one of the
+# REPORT_TABLE reasons a normal report rolls - melees are placed by
+# _roll_melees once the scoring is known (see there for when they happen).
+MELEE_REASON = "Engaging in a Melee"
+MELEE_CHARGE = "engaging in a melee"
+
 # Reason -> [(charge, games range)] - the shape season_commands reads.
 REPORT_REASONS = {}
 for _reason, _charge, _games, *_rest in REPORT_TABLE:
@@ -941,7 +1115,8 @@ def _generate_report(player, rng):
     row (reason, charge, games range, names a victim, injury chance,
     injuries) plus the suspension games. The caller decides what to actually
     reveal - the live feed only ever shows the reason (and the victim)."""
-    reason = rng.choices(REPORT_CATEGORIES, weights=[REPORT_REASON_WEIGHTS[r] for r in REPORT_CATEGORIES], k=1)[0]
+    reasons = list(REPORT_REASON_WEIGHTS)
+    reason = rng.choices(reasons, weights=[REPORT_REASON_WEIGHTS[r] for r in reasons], k=1)[0]
     row = rng.choice([r for r in REPORT_TABLE if r[0] == reason])
     min_games, max_games = row[2]
     return row, rng.randint(min_games, max_games)
@@ -966,13 +1141,14 @@ class MatchEvent:
         "kind", "quarter", "minute", "match_minute", "team_name", "player",
         "injury_category", "injury_diagnosis", "injury_recovery_weeks",
         "report_category", "report_charge", "report_suspension_games", "report_victim",
-        "after_siren", "siren_beater_winner", "rushed",
+        "after_siren", "siren_beater_winner", "rushed", "melee_leader",
     )
 
     def __init__(self, kind, quarter, minute, match_minute, team_name, player,
                  injury_category=None, injury_diagnosis=None, injury_recovery_weeks=None,
                  report_category=None, report_charge=None, report_suspension_games=None,
-                 report_victim=None, after_siren=False, siren_beater_winner=False, rushed=False):
+                 report_victim=None, after_siren=False, siren_beater_winner=False, rushed=False,
+                 melee_leader=None):
         # "goal" / "behind" / "injury" / "report", or an injury's follow-up:
         # "injury_return" (back on the ground) / "injury_ruled_out"
         self.kind = kind
@@ -991,6 +1167,9 @@ class MatchEvent:
         self.after_siren = after_siren  # this shot landed right after its quarter's siren
         self.siren_beater_winner = siren_beater_winner  # Q4 after-siren GOAL that won the match
         self.rushed = rushed  # a "behind" the defense conceded rather than the shooter's own accuracy - see RUSHED_BEHIND_CHANCE
+        # A melee is one moment: its first report leads, and every other
+        # player's report takes the leader's timestamp (see _enforce_minimum_event_gap).
+        self.melee_leader = melee_leader
 
 INTERCHANGE_SLOTS = {"INT1", "INT2", "INT3", "INT4", "INT5"}
 # Interchange players get reduced pull on their group's strength - coaches
@@ -1070,7 +1249,13 @@ class Player:
 # week's votes, just not compound into a runaway season total. See
 # brownlow_votes()'s docstring for how this combines with
 # BROWNLOW_POSITION_VOTE_WEIGHT/BROWNLOW_WINNING_TEAM_VOTE_WEIGHT below.
-BROWNLOW_VOTE_NOISE_STDDEV = 0.8
+#
+# Lowered 0.8 -> 0.4 (Nov 2026) to lift winning tallies: re-measured on the
+# current engine (20 teams, 24 rounds, 60 seasons on real lineups), 0.8 had
+# winners at a median 27 (24-31, never 40); 0.4 gives a median 33 (most
+# seasons 30-38, 40+ about one season in 20), still a ~3-vote median winning
+# margin and nearly as many different winners.
+BROWNLOW_VOTE_NOISE_STDDEV = 0.4
 
 # Extra per-slot-group multiplier applied on top of brownlow_votes_proxy,
 # BEFORE noise. Empirically calibrated against realistic full-season sims
@@ -1147,11 +1332,20 @@ BROWNLOW_WINNING_TEAM_VOTE_WEIGHT = 1.2
 # count is near-zero with high relative noise - included it would just
 # add spurious swings, not real signal; same reasoning excludes spoils
 # from ruck, whose spoil rate barely differs from a modest baseline).
+# Re-measured (3,000 simulate_match_with_events matches on real lineups)
+# after hitouts became ruck contests and disposals got their wider
+# good-day/bad-day swings - the "ruck" group spans main rucks (~30
+# hitouts) and backups (~7). Checked against vote share: with these,
+# defense/midfield/forward players each average ~0.61-0.69 votes a game
+# (0.65 = perfectly even) and rucks ~0.80.
 BEST_FAIREST_BASELINES = {
-    "defense": {"disposals": (14.7, 6.9), "marks": (5.9, 2.8), "tackles": (3.1, 1.7), "spoils": (2.5, 1.7)},
-    "midfield": {"disposals": (20.1, 9.9), "tackles": (4.9, 2.9), "goals": (0.5, 0.8), "marks": (4.0, 2.2)},
-    "forward": {"goals": (1.1, 1.2), "disposals": (12.7, 5.6), "marks": (4.2, 2.0), "tackles": (4.2, 2.7)},
-    "ruck": {"hitouts": (25.6, 7.7), "disposals": (14.5, 6.3), "marks": (3.8, 1.9), "tackles": (3.1, 1.6)},
+    "defense": {"disposals": (14.5, 6.4), "marks": (5.2, 1.9), "tackles": (2.4, 1.3), "spoils": (2.2, 1.6)},
+    "midfield": {"disposals": (20.6, 7.5), "tackles": (4.7, 1.8), "goals": (0.5, 0.7), "marks": (3.9, 1.5)},
+    "forward": {"goals": (1.1, 1.1), "disposals": (12.5, 4.7), "marks": (4.0, 1.7), "tackles": (3.0, 1.7)},
+    # No hitouts: they mostly measure how many contests a ruck attends (a
+    # lone ruck racks them up without playing any better), so rucks are
+    # judged on the same general play as everyone else.
+    "ruck": {"disposals": (16.2, 5.6), "marks": (3.7, 1.4), "tackles": (3.1, 1.2)},
 }
 
 # Noise stddev for best_and_fairest_votes(), same multiplicative-Gaussian
@@ -1174,6 +1368,76 @@ BEST_FAIREST_BASELINES = {
 # groups the underlying proxy/baselines already favour a little).
 BEST_FAIREST_VOTE_NOISE_STDDEV = 0.8
 
+# Best & fairest positions - each on-field slot's role, for ranking a game
+# against games in the same role (BEST_FAIREST_POSITION_QUANTILES). A bench
+# player is ranked as the role his bench group most resembles, so his
+# fewer minutes show (he rarely polls, as before).
+BEST_FAIREST_POSITION_OF_SLOT = {
+    "LBP": "back pocket", "RBP": "back pocket", "FB": "full back",
+    "LHB": "half back", "RHB": "half back", "CHB": "centre half back",
+    "LW": "wing", "RW": "wing", "C": "inside mid", "RR": "inside mid", "RO": "inside mid", "R": "ruck",
+    "LHF": "half forward", "RHF": "half forward", "CHF": "centre half forward",
+    "LFP": "forward pocket", "RFP": "forward pocket", "FF": "full forward",
+}
+BEST_FAIREST_POSITION_OF_BENCH_GROUP = {
+    "defense": "half back", "midfield": "inside mid", "forward": "half forward", "ruck": "ruck",
+}
+
+
+def best_fairest_position(player):
+    if player.slot in INTERCHANGE_SLOTS:
+        return BEST_FAIREST_POSITION_OF_BENCH_GROUP[player_group(player)]
+    return BEST_FAIREST_POSITION_OF_SLOT[player.slot]
+
+
+def _best_fairest_raw_total(stat_line):
+    """Sum of z-scores for the stats that matter in this player's role
+    (BEST_FAIREST_BASELINES) - before ranking against his position."""
+    group = player_group(stat_line.player)
+    return sum((getattr(stat_line, stat) - mean) / std for stat, (mean, std) in BEST_FAIREST_BASELINES[group].items())
+
+
+# Each position's raw B&F total, measured over 6,000 matches in a league
+# where every player is rated 90 and plays his natural position: the
+# value at every 2.5% step (first = lowest, last = highest). Regenerate if
+# the stat model or BEST_FAIREST_BASELINES change.
+BEST_FAIREST_POSITION_QUANTILES = {
+    "back pocket": [-8.224, -2.861, -2.537, -2.294, -2.092, -1.981, -1.866, -1.767, -1.669, -1.566, -1.496, -1.409, -1.340, -1.253, -1.196, -1.126, -1.085, -0.998, -0.929, -0.871, -0.784, -0.715, -0.628, -0.587, -0.529, -0.460, -0.373, -0.316, -0.217, -0.159, -0.061, 0.054, 0.153, 0.211, 0.355, 0.466, 0.622, 0.778, 0.992, 1.316, 3.706],  # n=24000
+    "centre half back": [-8.224, -2.594, -2.179, -2.010, -1.854, -1.698, -1.554, -1.455, -1.385, -1.287, -1.229, -1.114, -1.044, -0.974, -0.917, -0.818, -0.760, -0.703, -0.616, -0.559, -0.517, -0.448, -0.390, -0.304, -0.234, -0.147, -0.090, 0.009, 0.066, 0.165, 0.223, 0.321, 0.391, 0.531, 0.605, 0.749, 0.905, 1.062, 1.316, 1.629, 4.499],  # n=12000
+    "centre half forward": [-7.777, -3.084, -2.658, -2.388, -2.221, -2.020, -1.857, -1.741, -1.594, -1.482, -1.374, -1.269, -1.161, -1.056, -0.948, -0.844, -0.782, -0.677, -0.573, -0.468, -0.360, -0.302, -0.194, -0.089, 0.015, 0.124, 0.228, 0.336, 0.444, 0.549, 0.704, 0.820, 0.975, 1.137, 1.300, 1.505, 1.721, 1.988, 2.317, 2.897, 6.368],  # n=12000
+    "forward pocket": [-7.777, -2.546, -2.120, -1.907, -1.695, -1.532, -1.369, -1.261, -1.106, -0.998, -0.894, -0.786, -0.681, -0.623, -0.515, -0.410, -0.305, -0.205, -0.139, -0.035, 0.066, 0.128, 0.228, 0.336, 0.441, 0.499, 0.604, 0.712, 0.816, 0.925, 1.029, 1.145, 1.300, 1.455, 1.610, 1.776, 1.993, 2.256, 2.577, 3.115, 7.119],  # n=24000
+    "full back": [-8.224, -2.594, -2.212, -2.010, -1.854, -1.698, -1.554, -1.484, -1.385, -1.299, -1.229, -1.142, -1.073, -0.986, -0.917, -0.859, -0.772, -0.703, -0.645, -0.559, -0.517, -0.448, -0.390, -0.304, -0.234, -0.147, -0.090, -0.020, 0.066, 0.136, 0.223, 0.321, 0.391, 0.519, 0.634, 0.749, 0.905, 1.074, 1.316, 1.629, 3.775],  # n=12000
+    "full forward": [-7.777, -3.084, -2.708, -2.438, -2.225, -2.062, -1.907, -1.749, -1.637, -1.482, -1.424, -1.269, -1.169, -1.103, -0.998, -0.894, -0.793, -0.728, -0.623, -0.523, -0.418, -0.360, -0.252, -0.147, -0.039, 0.066, 0.174, 0.286, 0.394, 0.502, 0.654, 0.762, 0.925, 1.083, 1.245, 1.455, 1.671, 1.942, 2.309, 2.897, 6.158],  # n=12000
+    "half back": [-8.224, -2.022, -1.657, -1.397, -1.229, -1.056, -0.929, -0.784, -0.674, -0.571, -0.472, -0.373, -0.304, -0.205, -0.118, -0.032, 0.038, 0.108, 0.194, 0.268, 0.351, 0.432, 0.523, 0.610, 0.679, 0.778, 0.848, 0.934, 1.021, 1.131, 1.247, 1.334, 1.461, 1.571, 1.716, 1.872, 2.057, 2.283, 2.554, 3.011, 5.725],  # n=24000
+    "half forward": [-7.777, -2.546, -2.120, -1.857, -1.687, -1.482, -1.319, -1.211, -1.106, -0.994, -0.890, -0.781, -0.677, -0.573, -0.468, -0.410, -0.305, -0.197, -0.139, -0.035, 0.066, 0.128, 0.228, 0.333, 0.441, 0.546, 0.604, 0.712, 0.816, 0.925, 1.029, 1.184, 1.297, 1.455, 1.613, 1.776, 1.988, 2.256, 2.580, 3.115, 8.771],  # n=24000
+    "inside mid": [-8.672, -3.517, -3.117, -2.872, -2.694, -2.472, -2.339, -2.205, -2.110, -2.050, -1.917, -1.805, -1.710, -1.650, -1.517, -1.421, -1.361, -1.250, -1.155, -1.094, -0.983, -0.888, -0.828, -0.717, -0.621, -0.510, -0.428, -0.317, -0.183, -0.072, 0.045, 0.179, 0.334, 0.483, 0.674, 0.868, 1.112, 1.401, 1.779, 2.407, 7.442],  # n=36000
+    "ruck": [-8.119, -3.060, -2.702, -2.464, -2.226, -2.167, -1.988, -1.869, -1.810, -1.631, -1.631, -1.452, -1.452, -1.333, -1.274, -1.155, -1.095, -0.976, -0.917, -0.798, -0.798, -0.679, -0.619, -0.560, -0.440, -0.381, -0.262, -0.262, -0.083, -0.083, 0.095, 0.155, 0.274, 0.452, 0.512, 0.690, 0.810, 1.107, 1.345, 1.702, 4.321],  # n=12000
+    "wing": [-8.672, -3.650, -3.272, -3.005, -2.872, -2.739, -2.583, -2.472, -2.339, -2.294, -2.183, -2.050, -1.977, -1.917, -1.783, -1.694, -1.628, -1.517, -1.421, -1.361, -1.250, -1.155, -1.094, -0.983, -0.888, -0.805, -0.694, -0.583, -0.488, -0.355, -0.221, -0.088, 0.045, 0.201, 0.372, 0.579, 0.785, 1.074, 1.474, 2.030, 7.671],  # n=24000
+}
+
+
+# Fantasy points - a simple all-round scoring of a player's game: points per
+# disposal, mark, tackle, hitout, goal and behind. Worked out from the stat
+# line rather than stored, and rounded UP to a whole number (half-point
+# disposals and hitouts can leave a .5).
+FANTASY_POINTS = {"disposals": 2.5, "marks": 3, "tackles": 4, "hitouts": 0.5, "goals": 6, "behinds": 1}
+
+
+def fantasy_points_of(get):
+    """One game's fantasy points, rounded up - get(stat) returns that game's
+    value for a stat (a stat line's attribute, a stored row's column)."""
+    return math.ceil(sum((get(stat) or 0) * points for stat, points in FANTASY_POINTS.items()))
+
+
+def fantasy_points_sql(prefix=""):
+    """SQL for one stored game's fantasy points, rounded up the same way as
+    fantasy_points_of - wrap in SUM() for a season total (each game rounded
+    up first, then added). Works in whole half-points, so every value in
+    FANTASY_POINTS must be a multiple of 0.5."""
+    assert all((points * 2) == int(points * 2) for points in FANTASY_POINTS.values()), FANTASY_POINTS
+    halves = " + ".join(f"{int(points * 2)} * COALESCE({prefix}{stat}, 0)" for stat, points in FANTASY_POINTS.items())
+    return f"((({halves}) + 1) / 2)"
+
 
 class PlayerStatLine:
     """Accumulated per-player stats for one simulated match."""
@@ -1187,10 +1451,19 @@ class PlayerStatLine:
         self.tackles = 0
         self.spoils = 0
         self.hitouts = 0
+        self.rebound_50s = 0
+        self.intercept_marks = 0
+        self.clearances = 0
+        self.score_involvements = 0
 
     @property
     def score_contribution(self):
         return self.goals * 6 + self.behinds
+
+    @property
+    def fantasy_points(self):
+        """Fantasy points for the match (see FANTASY_POINTS), rounded up."""
+        return fantasy_points_of(lambda stat: getattr(self, stat))
 
     @property
     def brownlow_votes_proxy(self):
@@ -1203,15 +1476,16 @@ class PlayerStatLine:
         score_contribution, a different property, for ladder points).
         Disposals dominate (a genuinely huge ~30+ disposal game can
         outscore a bag of 3-4 goals); tackles are bumped up too since a
-        heavy tackling game draws real votes in real life; spoils/hitouts
-        stay minor, role-specific value-adds rather than vote-getters."""
+        heavy tackling game draws real votes in real life; spoils stay a
+        minor, role-specific value-add rather than a vote-getter. Hitouts
+        don't count at all - they mostly measure how many contests a ruck
+        attends (a lone ruck racks them up without playing any better)."""
         return (
             self.goals * 3 + self.behinds * 0.5
             + self.disposals * 1.0
             + self.marks * 0.5
             + self.tackles * 1.0
             + self.spoils * 0.2
-            + self.hitouts * 0.2
         )
 
     @property
@@ -1231,11 +1505,25 @@ class PlayerStatLine:
         a big midfield game are judged on equal footing relative to what's
         normal for each role, not squeezed onto the same
         disposal-dominated yardstick."""
-        group = player_group(self.player)
-        total = 0.0
-        for stat_name, (mean, std) in BEST_FAIREST_BASELINES[group].items():
-            total += (getattr(self, stat_name) - mean) / std
-        return total
+        # The raw z-score total is then ranked against games played in the
+        # same position (see BEST_FAIREST_POSITION_QUANTILES) and turned
+        # into a standard score - so a top-5% game for a ruck counts the same
+        # as a top-5% game for a full-back, and equally rated players have
+        # the same chance of votes whatever position they play.
+        raw = _best_fairest_raw_total(self)
+        quantiles = BEST_FAIREST_POSITION_QUANTILES[best_fairest_position(self.player)]
+        steps = len(quantiles) - 1
+        if raw <= quantiles[0]:
+            percentile = 0.5 / steps
+        elif raw >= quantiles[-1]:
+            percentile = 1 - 0.5 / steps
+        else:
+            i = bisect.bisect_right(quantiles, raw) - 1
+            low, high = quantiles[i], quantiles[i + 1]
+            within = (raw - low) / (high - low) if high > low else 0.5
+            percentile = (i + within) / steps
+            percentile = min(max(percentile, 0.5 / steps), 1 - 0.5 / steps)
+        return statistics.NormalDist().inv_cdf(percentile)
 
 
 class TeamMatchResult:
@@ -1337,8 +1625,8 @@ class MatchResult:
              a competitive field far more than a deterministic formula
              alone would produce.
         Together these are purely a vote-count-realism tool, tuned so a
-        season of simulated rounds produces medallist tallies closer to
-        the real medal's usual high-20s/low-30s range - none of them
+        season of simulated rounds produces medallist tallies mostly in
+        the 30-35 range, 40 on occasion - none of them
         affect any other stat, ladder result, or match outcome.
 
         Returns {player_id: votes} for exactly the top 3 (ties broken by
@@ -1666,7 +1954,16 @@ def _goal_chance(shooter, league_avg_ovr):
     return min(BASE_GOAL_ACCURACY_OTHER + 0.06, max(BASE_GOAL_ACCURACY_OTHER - 0.06, chance))
 
 
-def _simulate_disposals(team_players, own_strengths, opp_strengths, variance, rng, scale=1.0):
+def _disposal_ovr_exponent(player):
+    """How steeply rating drives this player's share of the ball - flatter
+    for a key forward playing forward (see KEY_FORWARD_DISPOSAL_OVR_EXPONENT)."""
+    if player.position == "KEY FWD" and player_group(player) == "forward":
+        return KEY_FORWARD_DISPOSAL_OVR_EXPONENT
+    return DISPOSAL_OVR_EXPONENT
+
+
+def _simulate_disposals(team_players, own_strengths, opp_strengths, variance, rng, scale=1.0,
+                        league_avg_ovr=None, expected_out=None):
     """Team-total-first, same shape as goals: _disposal_count() rolls one
     number for the whole team (driven by relative team strength), then that
     total is split across the 23 players proportionally by disposal_tier
@@ -1680,18 +1977,77 @@ def _simulate_disposals(team_players, own_strengths, opp_strengths, variance, rn
     player even though the team total itself has plausible variance."""
     team_total = _disposal_count(own_strengths, opp_strengths, variance, rng, scale)
 
-    weights = []
+    # Each player's form for the day is one draw, z. A below-par day (z < 0)
+    # cuts his share of the ball by a PERCENTAGE (DISPOSAL_INDIVIDUAL_VARIANCE,
+    # tapering via DISPOSAL_BAD_DAY_STEEPNESS so it never hits zero) - so even
+    # an elite mid has the odd quiet game. A good day (z > 0) ADDS a set
+    # number of disposals (DISPOSAL_UPSIDE_DISPOSALS, less outside the
+    # midfield) rather than a percentage - so a lower-rated mid can have a
+    # big game without an elite mid's share running away to 50-60. The
+    # rescale to the team total below keeps averages where they were.
+    spread = DISPOSAL_INDIVIDUAL_VARIANCE * max(0.05, variance)
+    upside = DISPOSAL_UPSIDE_DISPOSALS * scale * max(0.05, variance) / DEFAULT_VARIANCE
+    high_tier = DISPOSAL_TIER_WEIGHT["high"]
+    tiers = []
     for p in team_players:
         tier_weight = DISPOSAL_TIER_WEIGHT[disposal_tier(p)]
-        base_weight = tier_weight * (p.effective_ovr ** DISPOSAL_OVR_EXPONENT)
-        noise = max(0.05, rng.gauss(1.0, DISPOSAL_INDIVIDUAL_VARIANCE * max(0.05, variance)))
-        weights.append(base_weight * noise)
-    weight_total = sum(weights)
+        if p.slot in WING_SLOTS:
+            tier_weight *= WING_DISPOSAL_WEIGHT
+        tiers.append(tier_weight)
+    tier_total = sum(tiers)
 
-    # Proportional split, then round with a residual correction so the
-    # per-player total always sums to EXACTLY the team total rolled above -
-    # naive independent rounding would drift by a few disposals either way.
-    raw_shares = [team_total * w / weight_total for w in weights]
+    # Each player's expected disposals, two ways:
+    #   relative - his slice of the team total by rating against his own
+    #     teammates (a star among weak teammates takes a huge slice);
+    #   standalone - what a player of his rating and role gets at an
+    #     average club, with whatever the team's total comes in over or
+    #     under that shared out by role only, not by rating.
+    # DISPOSAL_TEAMMATE_EFFECT blends them (1 = all relative, 0 = all
+    # standalone). Both add up to the team total.
+    exponents = [_disposal_ovr_exponent(p) for p in team_players]
+    ratings = [tier * (p.effective_ovr ** e) for tier, p, e in zip(tiers, team_players, exponents)]
+    rating_total = sum(ratings)
+    relative = [team_total * r / rating_total for r in ratings]
+    reference = league_avg_ovr or (sum(p.effective_ovr for p in team_players) / len(team_players))
+    standalone = [BASE_DISPOSALS_PER_TEAM * scale * tier * (p.effective_ovr / reference) ** e / tier_total
+                  for tier, p, e in zip(tiers, team_players, exponents)]
+    leftover = team_total - sum(standalone)
+    standalone = [d + leftover * tier / tier_total for d, tier in zip(standalone, tiers)]
+    expected = [max(0.0, DISPOSAL_TEAMMATE_EFFECT * r + (1 - DISPOSAL_TEAMMATE_EFFECT) * a)
+                for r, a in zip(relative, standalone)]
+    if expected_out is not None:
+        # Each player's expected disposals before his form for the day - so
+        # the role stats can follow a big or quiet day (see ROLE_STAT_DISPOSAL_LINK).
+        for p, e in zip(team_players, expected):
+            expected_out[p.player_id] = expected_out.get(p.player_id, 0.0) + e
+
+    raw_shares = []
+    for e, tier in zip(expected, tiers):
+        z = rng.gauss(0.0, 1.0)
+        bad_day = math.exp(z * spread * DISPOSAL_BAD_DAY_STEEPNESS) if z < 0 else 1.0
+        good_day = upside * (tier / high_tier) * max(z, 0.0)
+        raw_shares.append(e * bad_day + good_day)
+
+    # Rescaled back to the team total.
+    raw_total = sum(raw_shares)
+    raw_shares = [share * team_total / raw_total for share in raw_shares]
+
+    # Soft ceiling: up to DISPOSAL_CEILING_START a game is untouched; past
+    # it each extra disposal gets harder to come by (approaching START +
+    # SOFTNESS), so 45+ games happen but stay rare. Whatever's trimmed is
+    # shared among the uncapped teammates, so the team total is unchanged.
+    start = DISPOSAL_CEILING_START * scale
+    softness = DISPOSAL_CEILING_SOFTNESS * scale
+    capped = [d if d <= start else start + softness * math.tanh((d - start) / softness) for d in raw_shares]
+    trimmed = sum(raw_shares) - sum(capped)
+    uncapped_total = sum(d for d in capped if d <= start)
+    if trimmed > 0 and uncapped_total > 0:
+        capped = [d * (1 + trimmed / uncapped_total) if d <= start else d for d in capped]
+    raw_shares = capped
+
+    # Rounded with a residual correction so the per-player total always sums
+    # to EXACTLY the team total rolled above - naive independent rounding
+    # would drift by a few disposals either way.
     disposals = [int(share) for share in raw_shares]
     remainder = team_total - sum(disposals)
     # Hand out the leftover disposals to whichever players lost the most to
@@ -1702,6 +2058,126 @@ def _simulate_disposals(team_players, own_strengths, opp_strengths, variance, rn
         disposals[i] += 1
 
     return {p.player_id: d for p, d in zip(team_players, disposals)}
+
+
+def role_stat_class(player):
+    """Which role a player counts as for the role stats this match (see
+    ROLE_STAT_TARGETS) - where he lines up, not his listed position: his
+    slot on the ground, or his resolved group off the bench. Within the
+    backline a key defender counts the same at full-back, centre half-back
+    or in a pocket; only the half-back flanks are their own role."""
+    group = player_group(player)
+    if group == "ruck":
+        return "ruck"
+    if group == "midfield":
+        return "wing" if player.slot in WING_SLOTS else "inside mid"
+    if group == "defense":
+        if player.slot in HIGH_DISPOSAL_SLOTS:
+            return "half-back flank"
+        if player.position in KEY_DEFENDER_POSITIONS:
+            return "key defender"
+        if player.slot in INTERCHANGE_SLOTS and player.position in ("DEF-MID", "UTILITY"):
+            return "half-back flank"
+        return "back pocket"
+    return "key forward" if player.position in KEY_FORWARD_POSITIONS else "general forward"
+
+
+def _role_stat_average(stat, player, league_avg_ovr):
+    """A player's average per game for one role stat (see ROLE_STAT_TARGETS)."""
+    role = role_stat_class(player)
+    worst, best = ROLE_STAT_TARGETS[stat][role]
+    low = league_avg_ovr - ROLE_STAT_WORST_BELOW_AVG
+    high = league_avg_ovr + ROLE_STAT_BEST_ABOVE_AVG[role]
+    t = min(max((player.effective_ovr - low) / (high - low), ROLE_STAT_T_MIN), ROLE_STAT_T_MAX)
+    return max(0.0, worst + (best - worst) * t)
+
+
+def _count_with_spread(mean, spread, rng):
+    """A whole-number count averaging `mean`, with variance about
+    spread * mean: a binomial count (p = 1 - spread, with a part-trial so the
+    average is exact) when spread < 1, a Poisson count at spread 1."""
+    if mean <= 0:
+        return 0
+    if spread >= 1:
+        limit, count, product = math.exp(-mean), 0, rng.random()
+        while product > limit:
+            count += 1
+            product *= rng.random()
+        return count
+    chance = 1.0 - spread
+    trials = mean / chance
+    whole = int(trials)
+    count = sum(rng.random() < chance for _ in range(whole))
+    if rng.random() < trials - whole:
+        count += rng.random() < chance
+    return count
+
+
+def _simulate_role_stats(team_players, league_avg_ovr, variance, rng, scale, match_factors, disposal_form,
+                         means_out=None):
+    """{player_id: {stat: count}} for the role stats, for one team over one
+    period. match_factors: {stat: multiplier} from the match's scoring (see
+    ROLE_STAT_SCORING_EFFECT); disposal_form: {player_id: his disposals
+    against expectation this match} (see ROLE_STAT_DISPOSAL_LINK). means_out,
+    if given, collects each player's score involvement average for the
+    team-level split in _allocate_score_involvements."""
+    variance_ratio = max(0.05, variance) / DEFAULT_VARIANCE
+    out = {}
+    for p in team_players:
+        line = {}
+        for stat in ROLE_STATS:
+            sd = ROLE_STAT_FORM_SD[stat] * variance_ratio
+            form = math.exp(rng.gauss(-sd * sd / 2, sd)) if sd > 0 else 1.0
+            form *= disposal_form.get(p.player_id, 1.0) ** ROLE_STAT_DISPOSAL_LINK[stat]
+            form = min(form, ROLE_STAT_MAX_FORM)
+            mean = _role_stat_average(stat, p, league_avg_ovr) * scale * match_factors[stat] * form
+            if stat == "score_involvements" and means_out is not None:
+                means_out[p.player_id] = means_out.get(p.player_id, 0.0) + mean
+                continue
+            line[stat] = _count_with_spread(mean, min(1.0, ROLE_STAT_SPREAD[stat] * variance_ratio), rng)
+        out[p.player_id] = line
+    return out
+
+
+def _allocate_score_involvements(result, means, team_scores, variance, rng):
+    """A team's score involvements: SCORE_INVOLVEMENTS_PER_SCORE for every
+    time it hit the scoreboard (with a little match-to-match spread), shared
+    among its players by their averages for the day (means: player_id ->
+    average from _simulate_role_stats). Every player is involved in each
+    score he kicks himself, and can't have more than his disposals."""
+    lines = result.stat_lines
+    weight_total = sum(means.values())
+    if not means or weight_total <= 0:
+        return
+    ratio = SCORE_INVOLVEMENTS_PER_SCORE * max(0.5, rng.gauss(1.0, SCORE_INVOLVEMENTS_TEAM_SPREAD))
+    total = round(team_scores * ratio)
+    spread = min(1.0, ROLE_STAT_SPREAD["score_involvements"] * max(0.05, variance) / DEFAULT_VARIANCE)
+
+    def floor(pid):
+        return lines[pid].goals + lines[pid].behinds
+
+    def ceiling(pid):
+        return max(floor(pid), lines[pid].disposals)
+
+    counts = {pid: min(ceiling(pid), max(floor(pid), _count_with_spread(total * m / weight_total, spread, rng)))
+              for pid, m in means.items()}
+    # Nudge to the exact team total, a player at a time in proportion to
+    # his share, within each player's floor and ceiling.
+    pids = list(means)
+    weights = [means[pid] for pid in pids]
+    diff = total - sum(counts.values())
+    for _ in range(2000):
+        if diff == 0:
+            break
+        pid = rng.choices(pids, weights=weights)[0]
+        if diff > 0 and counts[pid] < ceiling(pid):
+            counts[pid] += 1
+            diff -= 1
+        elif diff < 0 and counts[pid] > floor(pid):
+            counts[pid] -= 1
+            diff += 1
+    for pid, value in counts.items():
+        lines[pid].score_involvements = value
 
 
 def _simulate_tiered_stat(all_players, league_avg_ovr, variance, rng,
@@ -1726,30 +2202,48 @@ def _simulate_tiered_stat(all_players, league_avg_ovr, variance, rng,
     return stat_lines
 
 
-def _simulate_hitouts(all_players, league_avg_ovr, variance, rng, scale=1.0):
-    """Ruck players get a continuous OVR-scaled hitout count (same shape as
-    the other tiered stats). Everyone else is always exactly 0.
+def _ruck_pair(players):
+    """(main ruck, backup ruck) for a team's players on the ground. The main
+    ruck is whoever plays the R slot. The backup is a ruck on the bench (the
+    one _resolve_bench_groups has rucking), or failing that the best
+    ruck-eligible player elsewhere on the ground (e.g. a RUCK-FWD at full
+    forward) - None if there isn't one."""
+    main = next((p for p in players if p.slot == RUCK_SLOT), None)
+    backup = next((p for p in players if p.slot in INTERCHANGE_SLOTS and player_group(p) == "ruck"), None)
+    if backup is None:
+        others = [p for p in players if p is not main and p.slot not in INTERCHANGE_SLOTS
+                  and p.position in HITOUT_RUCK_POSITIONS]
+        backup = max(others, key=lambda p: p.overall_rating, default=None)
+    if main is None:
+        return backup, None
+    return main, backup
 
-    Only a player ACTUALLY PLAYING RUCK this match gets hitouts -
-    on-field, that's exactly RUCK_SLOT; on the bench, that's whoever
-    _resolve_bench_groups assigned .resolved_group = "ruck" to (at most
-    one player per team, and only when no true natural RUCK already
-    covers it - see that function's ruck-availability rule). A
-    RUCK-DEF/RUCK-FWD who didn't win the bench's ruck spot this match
-    (because a real ruck was already on the bench, or another
-    RUCK-DEF/RUCK-FWD claimed it first) correctly gets 0 hitouts, same as
-    any other non-ruck player - they're not genuinely rucking this game."""
-    stat_lines = {}
-    for p in all_players:
-        if p.position in HITOUT_RUCK_POSITIONS and player_group(p) == "ruck":
-            ovr_diff = p.effective_ovr - league_avg_ovr
-            sensitivity = HITOUT_OVR_SENSITIVITY_ABOVE_AVG if ovr_diff >= 0 else HITOUT_OVR_SENSITIVITY_BELOW_AVG
-            expected = max(10.0, BASE_HITOUTS + sensitivity * ovr_diff) * scale
-            value = max(0, round(rng.gauss(expected, expected * 0.25 * max(0.05, variance))))
+
+def _simulate_ruck_contests(home_players, away_players, rng, scale=1.0):
+    """Hitouts for both teams' players over `scale` of a match's ruck
+    contests - each contest won by one of the two rucks attending it (see
+    RUCK_CONTESTS_PER_MATCH). Returns {player_id: hitouts} for every player
+    passed in (0 for everyone who isn't a ruck)."""
+    hitouts = {p.player_id: 0 for p in list(home_players) + list(away_players)}
+    contests = max(0, round(rng.gauss(RUCK_CONTESTS_PER_MATCH, RUCK_CONTESTS_SPREAD) * scale))
+    pairs = (_ruck_pair(home_players), _ruck_pair(away_players))
+
+    def attending(pair):
+        main, backup = pair
+        if backup is not None and (main is None or rng.random() >= MAIN_RUCK_ATTENDANCE):
+            return backup
+        return main
+
+    for _ in range(contests):
+        home, away = attending(pairs[0]), attending(pairs[1])
+        if home is None or away is None:
+            winner = home or away  # nobody to contest against
         else:
-            value = 0
-        stat_lines[p.player_id] = value
-    return stat_lines
+            home_chance = 1 / (1 + math.exp(-(home.effective_ovr - away.effective_ovr) / RUCK_CONTEST_OVR_SCALE))
+            winner = home if rng.random() < home_chance else away
+        if winner is not None:
+            hitouts[winner.player_id] += 1
+    return hitouts
 
 
 def _simulate_team_shots(periods, side, league_avg_ovr, variance, rng, result,
@@ -1993,6 +2487,133 @@ def _roll_injuries_and_reports(home_team_name, home_players, away_team_name, awa
 
     absences.sort(key=lambda a: a[2])
     return absences
+
+
+# Melees. A report that names a victim sparks one MELEE_SPARK_CHANCE of the
+# time (more when the victim was hurt - and a bigger one); otherwise they
+# break out at random, MELEE_RATE_PER_MINUTE of the time each minute,
+# MELEE_CLOSE_MULTIPLIER times as often while the margin is within
+# MELEE_CLOSE_MARGIN. Never in the last MELEE_LATE_WINDOW_MINUTES of Q4
+# while it's that close. Tuned to ~1 melee every 7 matches.
+MELEE_SPARK_CHANCE = 0.30
+MELEE_SPARK_CHANCE_INJURY = 0.80
+MELEE_RATE_PER_MINUTE = 0.0007
+MELEE_CLOSE_MARGIN = 12
+MELEE_CLOSE_MULTIPLIER = 2.0
+MELEE_LATE_WINDOW_MINUTES = 15
+MELEE_COOLDOWN_MINUTES = 5  # no second melee this soon after one
+# How many players are in a melee (both teams together) - bigger after a
+# report that injured someone. Every size in the range is equally likely.
+MELEE_SIZE = (2, 8)
+MELEE_SIZE_AFTER_INJURY = (6, 12)
+
+
+def _melee_size(size_range, rng):
+    return rng.randint(*size_range)
+
+
+def _roll_melees(events, periods, quarter_lengths, home_team_name, away_team_name, rng):
+    """Adds melees to a finished timeline (scoring already placed, so how
+    close the game is at any moment is known). Each one is a report for
+    every player involved - always at least one from each team, all of
+    them on the ground at the time - posted one after another."""
+    scores = sorted((e for e in events if e.kind in ("goal", "behind") and not e.after_siren),
+                    key=lambda e: e.match_minute)
+    match_length = sum(quarter_lengths)
+
+    def margin_at(t):
+        home = away = 0
+        for e in scores:
+            if e.match_minute >= t:
+                break
+            points = 6 if e.kind == "goal" else 1
+            if e.team_name == home_team_name:
+                home += points
+            else:
+                away += points
+        return abs(home - away)
+
+    melee_times = []
+
+    def allowed(t):
+        if any(abs(t - other_t) < MELEE_COOLDOWN_MINUTES for other_t in melee_times):
+            return False
+        quarter, minute = _quarter_and_minute(t, quarter_lengths)
+        return not (quarter == 4 and minute >= quarter_lengths[3] - MELEE_LATE_WINDOW_MINUTES
+                    and margin_at(t) <= MELEE_CLOSE_MARGIN)
+
+    def on_ground(t):
+        period = next(p for p in periods if p.start <= t < p.end) if t < periods[-1].end else periods[-1]
+        return {home_team_name: period.home_players, away_team_name: period.away_players}
+
+    def add_melee(t, first, size_range):
+        """first: players who have to be in it (team_name, player), in order.
+        The rest of the melee is filled from players on the ground, at least
+        one from each team, then either side at random, up to its size."""
+        melee_times.append(t)
+        players_now = on_ground(t)
+        involved = list(first)
+        taken = {p.player_id for _team, p in involved}
+        size = max(_melee_size(size_range, rng), len(involved))
+
+        def pull_in(team_name):
+            pool = [p for p in players_now[team_name] if p.player_id not in taken]
+            if not pool:
+                return False
+            p = rng.choice(pool)
+            involved.append((team_name, p))
+            taken.add(p.player_id)
+            return True
+
+        for team_name in (home_team_name, away_team_name):
+            if all(team != team_name for team, _p in involved):
+                pull_in(team_name)
+        while len(involved) < size:
+            sides = [home_team_name, away_team_name]
+            rng.shuffle(sides)
+            if not (pull_in(sides[0]) or pull_in(sides[1])):
+                break
+        at = min(t, match_length - 0.01)
+        quarter, minute = _quarter_and_minute(at, quarter_lengths)
+        leader = None
+        for team_name, p in involved:
+            event = MatchEvent(
+                "report", quarter, minute, at, team_name, p,
+                report_category=MELEE_REASON, report_charge=MELEE_CHARGE, report_suspension_games=0,
+                melee_leader=leader,
+            )
+            events.append(event)
+            leader = leader or event
+
+    other = {home_team_name: away_team_name, away_team_name: home_team_name}
+
+    # Sparked by a report with a victim - the reported player is always in
+    # it, and so is the victim unless he was hurt (then it's a bigger one).
+    injured_at = {e.player.player_id: e.match_minute for e in events if e.kind == "injury"}
+    for report in [e for e in events if e.kind == "report" and e.report_victim is not None]:
+        victim = report.report_victim
+        hurt = abs(injured_at.get(victim.player_id, -99) - report.match_minute) < 0.05
+        if rng.random() >= (MELEE_SPARK_CHANCE_INJURY if hurt else MELEE_SPARK_CHANCE):
+            continue
+        t = report.match_minute + 0.02
+        if t >= match_length or not allowed(t):
+            continue
+        own, opp = report.team_name, other[report.team_name]
+        if hurt:
+            add_melee(t, [(own, report.player)], MELEE_SIZE_AFTER_INJURY)
+        else:
+            add_melee(t, [(own, report.player), (opp, victim)], MELEE_SIZE)
+
+    # Breaking out on their own - more often in a close game.
+    for minute in range(int(match_length)):
+        t = minute + rng.random()
+        if t >= match_length:
+            continue
+        chance = MELEE_RATE_PER_MINUTE
+        if margin_at(t) <= MELEE_CLOSE_MARGIN:
+            chance *= MELEE_CLOSE_MULTIPLIER
+        if rng.random() < chance and allowed(t):
+            add_melee(t, [], MELEE_SIZE)
 
 
 def _keep_absent_players_off_the_scoresheet(events, quarter_lengths):
@@ -2481,6 +3102,7 @@ def _simulate_match_core(home_team_name, home_lineup, away_team_name, away_lineu
     def tackle_weight(p):
         return TACKLE_TIER_WEIGHT[_position_group_tier(p, TACKLE_TIER_POSITIONS)]
 
+    expected_disposals = {}
     # Disposals need each team's OWN/OPPONENT strengths (like shots), not
     # just a flat league_avg_ovr comparison like the other tiered stats -
     # doesn't fit apply_stat's generic per-team-independent signature.
@@ -2488,7 +3110,8 @@ def _simulate_match_core(home_team_name, home_lineup, away_team_name, away_lineu
         scale = (period.end - period.start) / match_length
         for side, result in (("home", home_result), ("away", away_result)):
             own_str, opp_str = period.strengths(side)
-            values = _simulate_disposals(period.players(side), own_str, opp_str, variance, rng, scale=scale)
+            values = _simulate_disposals(period.players(side), own_str, opp_str, variance, rng, scale=scale,
+                                         league_avg_ovr=league_avg_ovr, expected_out=expected_disposals)
             for player_id, value in values.items():
                 result.stat_lines[player_id].disposals += value
 
@@ -2513,9 +3136,48 @@ def _simulate_match_core(home_team_name, home_lineup, away_team_name, away_lineu
     apply_stat("spoils", _simulate_tiered_stat, league_avg_ovr, variance, rng,
                spoil_weight, BASE_SPOILS,
                SPOIL_OVR_SENSITIVITY_ABOVE_AVG, SPOIL_OVR_SENSITIVITY_BELOW_AVG, 0.2)
-    apply_stat("hitouts", _simulate_hitouts, league_avg_ovr, variance, rng)
+    # Hitouts are a head-to-head contest between the two teams' rucks, so
+    # unlike the stats above they're generated for both teams together.
+    for period in periods:
+        scale = (period.end - period.start) / match_length
+        values = _simulate_ruck_contests(period.home_players, period.away_players, rng, scale=scale)
+        for result in (home_result, away_result):
+            for player_id, line in result.stat_lines.items():
+                line.hitouts += values.get(player_id, 0)
+
+    # Rebound 50s, intercept marks, clearances, score involvements - scaled
+    # by how the match went (ROLE_STAT_SCORING_EFFECT), then kept consistent
+    # with the stats above: each is a disposal (intercept marks are marks),
+    # and a player is involved in every score he kicks himself.
+    scoring_shots = {id(result): sum(l.goals + l.behinds for l in result.stat_lines.values()) + result.rushed_behinds
+                     for result in (home_result, away_result)}
+    disposal_form = {}
+    for result in (home_result, away_result):
+        for player_id, line in result.stat_lines.items():
+            if player_id in expected_disposals:
+                disposal_form[player_id] = min(2.0, (line.disposals + 2) / (expected_disposals[player_id] + 2))
+    for side, result, opponent in (("home", home_result, away_result), ("away", away_result, home_result)):
+        factors = {}
+        for stat, (whose, exponent) in ROLE_STAT_SCORING_EFFECT.items():
+            shots = scoring_shots[id(result if whose == "own" else opponent)]
+            factors[stat] = (max(1, shots) / AVERAGE_SCORING_SHOTS) ** exponent
+        si_means = {}
+        for period in periods:
+            scale = (period.end - period.start) / match_length
+            values = _simulate_role_stats(period.players(side), league_avg_ovr, variance, rng, scale, factors,
+                                          disposal_form, means_out=si_means)
+            for player_id, counts in values.items():
+                line = result.stat_lines[player_id]
+                for stat, value in counts.items():
+                    setattr(line, stat, getattr(line, stat) + value)
+        for line in result.stat_lines.values():
+            line.rebound_50s = min(line.rebound_50s, line.disposals)
+            line.clearances = min(line.clearances, line.disposals)
+            line.intercept_marks = min(line.intercept_marks, line.marks)
+        _allocate_score_involvements(result, si_means, scoring_shots[id(result)], variance, rng)
 
     if build_events:
+        _roll_melees(events, periods, quarter_lengths, home_team_name, away_team_name, rng)
         events.sort(key=lambda e: e.match_minute)
         _enforce_minimum_event_gap(events, quarter_lengths)
         events.sort(key=lambda e: e.match_minute)

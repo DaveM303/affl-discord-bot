@@ -284,6 +284,7 @@ class AdminCommands(commands.Cog):
         live_match_feed_channel="Channel where live match events (goals, behinds, injuries) are posted",
         results_channel="Channel where completed in-season match results are posted",
         ladder_channel="Channel where the ladder is posted when advancing to the next round",
+        fixtures_channel="Channel where each round's fixtures are posted when it starts",
         season_1_year="Calendar year of Season 1 (for player aging)",
         result_delay_seconds="Delay between match results when simming a full round (0 = post all results at once)"
     )
@@ -302,11 +303,12 @@ class AdminCommands(commands.Cog):
         live_match_feed_channel: discord.TextChannel = None,
         results_channel: discord.TextChannel = None,
         ladder_channel: discord.TextChannel = None,
+        fixtures_channel: discord.TextChannel = None,
         season_1_year: int = None,
         result_delay_seconds: app_commands.Range[int, 0, 300] = None
     ):
         # If no parameters provided, show current settings
-        if all(ch is None for ch in [lineups_channel, delist_log_channel, trade_approval_channel, trade_log_channel, auctions_log_channel, bot_logs_channel, draft_channel, injury_list_channel, admin_controls_channel, live_match_feed_channel, results_channel, ladder_channel, season_1_year, result_delay_seconds]):
+        if all(ch is None for ch in [lineups_channel, delist_log_channel, trade_approval_channel, trade_log_channel, auctions_log_channel, bot_logs_channel, draft_channel, injury_list_channel, admin_controls_channel, live_match_feed_channel, results_channel, ladder_channel, fixtures_channel, season_1_year, result_delay_seconds]):
             async with aiosqlite.connect(DB_PATH) as db:
                 cursor = await db.execute(
                     """SELECT setting_key, setting_value FROM settings
@@ -315,7 +317,8 @@ class AdminCommands(commands.Cog):
                                              'auctions_log_channel_id', 'bot_logs_channel_id', 'draft_channel_id',
                                              'injury_list_channel_id', 'live_match_control_channel_id',
                                              'live_match_feed_channel_id', 'results_channel_id',
-                                             'ladder_channel_id', 'season_1_year', 'result_delay_seconds')"""
+                                             'ladder_channel_id', 'fixtures_channel_id', 'season_1_year',
+                                             'result_delay_seconds')"""
                 )
                 results = await cursor.fetchall()
 
@@ -418,6 +421,14 @@ class AdminCommands(commands.Cog):
             else:
                 channel_display = "*Not set*"
             embed.add_field(name="Ladder Channel", value=channel_display, inline=False)
+
+            # Fixtures Channel
+            if 'fixtures_channel_id' in settings and settings['fixtures_channel_id']:
+                channel = interaction.guild.get_channel(int(settings['fixtures_channel_id']))
+                channel_display = channel.mention if channel else f"<#{settings['fixtures_channel_id']}> (channel not found)"
+            else:
+                channel_display = "*Not set*"
+            embed.add_field(name="Fixtures Channel", value=channel_display, inline=False)
 
             # Season 1 Year
             if 'season_1_year' in settings and settings['season_1_year']:
@@ -524,6 +535,13 @@ class AdminCommands(commands.Cog):
                     ("ladder_channel_id", str(ladder_channel.id))
                 )
                 updates.append(f"Ladder Channel → {ladder_channel.mention}")
+
+            if fixtures_channel:
+                await db.execute(
+                    "INSERT OR REPLACE INTO settings (setting_key, setting_value) VALUES (?, ?)",
+                    ("fixtures_channel_id", str(fixtures_channel.id))
+                )
+                updates.append(f"Fixtures Channel → {fixtures_channel.mention}")
 
             if season_1_year is not None:
                 await db.execute(
@@ -1301,6 +1319,7 @@ def parse_players_csv(data, teams):
                 continue
             if not low <= numbers[field] <= high:
                 problems.append(f"{label} {numbers[field]} isn't between {low} and {high}")
+
 
         team_text = cell("team")
         team = None

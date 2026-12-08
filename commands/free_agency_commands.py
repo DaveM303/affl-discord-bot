@@ -105,12 +105,38 @@ def band_text(band):
     return f"Band {band}" if band else "No comp"
 
 
+# One row per team that has confirmed (locked in) its bids for a season's
+# bidding period; deleted again by Edit Bids. Created by bot.py's init_db
+# (and on cog load, for databases that predate it).
+BID_CONFIRMATIONS_TABLE_SQL = """
+    CREATE TABLE IF NOT EXISTS free_agency_bid_confirmations (
+        season_number INTEGER NOT NULL,
+        team_id INTEGER NOT NULL,
+        confirmed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (season_number, team_id)
+    )"""
+
+BIDS_CONFIRMED_MESSAGE = ("❌ Your bids are confirmed - press **Edit Bids** in `/freeagencyhub` → "
+                          "View Current Bids to make changes.")
+
+
+async def bids_confirmed(db, season_number, team_id):
+    """Whether this team has confirmed (locked in) its bids this season."""
+    cursor = await db.execute(
+        "SELECT 1 FROM free_agency_bid_confirmations WHERE season_number = ? AND team_id = ?",
+        (season_number, team_id))
+    return await cursor.fetchone() is not None
+
+
 class FreeAgencyCommands(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
 
     async def cog_load(self):
         """Called when the cog is loaded - re-register persistent views"""
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute(BID_CONFIRMATIONS_TABLE_SQL)
+            await db.commit()
         await self.register_persistent_views()
 
     async def register_persistent_views(self):
@@ -328,7 +354,7 @@ class FreeAgencyCommands(commands.Cog):
 
         # Build embed
         embed = discord.Embed(
-            title=f"Season {season_number} Free Agency - Free Re-Signs Phase",
+            title=f"Season {season_number} Free Agency - Free Re-Signs",
             color=discord.Color.blue()
         )
 
@@ -674,13 +700,13 @@ class FreeAgencyCommands(commands.Cog):
                 # Get current season (active or offseason)
                 current_season = await get_current_season(db)
                 if current_season is None:
-                    await interaction.followup.send("❌ No active season found!")
+                    await interaction.followup.send("❌ No active season found!", ephemeral=True)
                     return
 
                 # Check if there's an active bidding period
                 period_status, max_points = await get_fa_period_for_season(db, current_season)
                 if period_status != 'bidding':
-                    await interaction.followup.send("❌ No active bidding period!")
+                    await interaction.followup.send("❌ No active bidding period!", ephemeral=True)
                     return
 
                 # Get player details
@@ -695,31 +721,35 @@ class FreeAgencyCommands(commands.Cog):
                 )
                 player_data = await cursor.fetchone()
                 if not player_data:
-                    await interaction.followup.send("❌ Player not found!")
+                    await interaction.followup.send("❌ Player not found!", ephemeral=True)
                     return
 
                 player_name, pos, age, ovr, player_team_id, contract_expiry, team_name, emoji_id = player_data
 
                 # Verify player is a free agent (contract expired = contract_expiry matches current season)
                 if contract_expiry != current_season:
-                    await interaction.followup.send(f"❌ {player_name} is not a free agent this season!")
+                    await interaction.followup.send(f"❌ {player_name} is not a free agent this season!", ephemeral=True)
                     return
 
                 # Get user's team
                 user_team_id, _ = await get_user_team(db, interaction.user)
 
                 if not user_team_id:
-                    await interaction.followup.send("❌ You don't have a team role!")
+                    await interaction.followup.send("❌ You don't have a team role!", ephemeral=True)
+                    return
+
+                if await bids_confirmed(db, current_season, user_team_id):
+                    await interaction.followup.send(BIDS_CONFIRMED_MESSAGE, ephemeral=True)
                     return
 
                 # Check player is not on user's team
                 if player_team_id == user_team_id:
-                    await interaction.followup.send(f"❌ You cannot bid on your own players! Wait for the matching period.")
+                    await interaction.followup.send(f"❌ You cannot bid on your own players! Wait for the matching period.", ephemeral=True)
                     return
 
                 # Validate bid amount
                 if amount < 1 or amount > max_points:
-                    await interaction.followup.send(f"❌ Bid amount must be between 1 and {max_points} points!")
+                    await interaction.followup.send(f"❌ Bid amount must be between 1 and {max_points} points!", ephemeral=True)
                     return
 
                 # Calculate user's remaining points (excluding current player)
@@ -746,7 +776,7 @@ class FreeAgencyCommands(commands.Cog):
                         f"❌ Insufficient points!\n\n"
                         f"**Available:** {remaining_points} points\n"
                         f"**Bid Amount:** {amount} points\n\n"
-                        f"Use `/freeagencyhub` to view your bids."
+                        f"Use `/freeagencyhub` to view your bids.", ephemeral=True
                     )
                     return
 
@@ -818,11 +848,11 @@ class FreeAgencyCommands(commands.Cog):
                 embed.set_footer(text="View all bids: /freeagencyhub")
 
         except Exception as e:
-            await interaction.followup.send(f"❌ Error: {e}")
+            await interaction.followup.send(f"❌ Error: {e}", ephemeral=True)
             return
 
         # Sent outside the try block so a failure here can't be mistaken for the bid itself failing
-        await interaction.followup.send(embed=embed)
+        await interaction.followup.send(embed=embed, ephemeral=True)
 
     @app_commands.command(name="freeagencyhub", description="Your free agency dashboard - re-signs, bids, matching, and league info")
     async def free_agency_hub(self, interaction: discord.Interaction):
@@ -832,7 +862,7 @@ class FreeAgencyCommands(commands.Cog):
             async with aiosqlite.connect(DB_PATH) as db:
                 current_season = await get_current_season(db)
                 if current_season is None:
-                    await interaction.followup.send("❌ No active season found!")
+                    await interaction.followup.send("❌ No active season found!", ephemeral=True)
                     return
 
                 user_team_id, user_team_name = await get_user_team(db, interaction.user)
@@ -845,10 +875,10 @@ class FreeAgencyCommands(commands.Cog):
 
                 view = FreeAgencyHubView(self.bot, user_team_id, user_team_name, current_season, emoji_id=user_team_emoji_id)
                 embed = await view.build(db)
-                await interaction.followup.send(embed=embed, view=view)
+                await interaction.followup.send(embed=embed, view=view, ephemeral=True)
 
         except Exception as e:
-            await interaction.followup.send(f"❌ Error: {e}")
+            await interaction.followup.send(f"❌ Error: {e}", ephemeral=True)
 
     async def period_action_autocomplete(self, interaction: discord.Interaction, current: str):
         """Dynamic autocomplete for free agency period actions based on current status"""
@@ -911,6 +941,55 @@ class FreeAgencyCommands(commands.Cog):
         elif action == "end_matching":
             await self.end_matching_period(interaction)
 
+    async def unconfirmed_match_teams(self, db, season_number):
+        """Teams yet to confirm their matches this matching period - every
+        team with a winning bid on one of its players that hasn't confirmed
+        its decisions. [(team_id, team_name, emoji_id)], by team name."""
+        cursor = await db.execute(
+            """SELECT DISTINCT t.team_id, t.team_name, t.emoji_id
+               FROM free_agency_results r
+               JOIN teams t ON r.original_team_id = t.team_id
+               WHERE r.season_number = ? AND r.winning_team_id IS NOT NULL AND r.confirmed_at IS NULL
+               ORDER BY t.team_name""",
+            (season_number,)
+        )
+        return await cursor.fetchall()
+
+    async def unconfirmed_bid_teams(self, db, season_number):
+        """Teams yet to confirm their bids this bidding period - every club
+        (any of them can bid). [(team_id, team_name, emoji_id)], by name."""
+        cursor = await db.execute(
+            """SELECT team_id, team_name, emoji_id FROM teams
+               WHERE team_name != 'Draft Pool'
+               AND team_id NOT IN (SELECT team_id FROM free_agency_bid_confirmations WHERE season_number = ?)
+               ORDER BY team_name""",
+            (season_number,)
+        )
+        return await cursor.fetchall()
+
+    async def unconfirmed_resign_teams(self, db, season_number):
+        """Teams yet to confirm their free re-signs this season: every team
+        with a free agent and a re-sign allowance above 0 that hasn't
+        confirmed. [(team_id, team_name, emoji_id)], by team name."""
+        cursor = await db.execute(
+            """SELECT DISTINCT t.team_id, t.team_name, t.emoji_id
+               FROM teams t
+               JOIN players p ON t.team_id = p.team_id
+               WHERE p.contract_expiry = ?
+               AND t.team_id NOT IN (
+                   SELECT DISTINCT team_id
+                   FROM free_agency_resigns
+                   WHERE season_number = ? AND confirmed = 1
+               )
+               ORDER BY t.team_name""",
+            (season_number, season_number)
+        )
+        teams = []
+        for team_id, team_name, emoji_id in await cursor.fetchall():
+            if await self.calculate_free_resign_allowance(db, team_id, season_number) > 0:
+                teams.append((team_id, team_name, emoji_id))
+        return teams
+
     async def check_period_status(self, interaction: discord.Interaction):
         """Check the current free agency period status"""
         try:
@@ -918,7 +997,7 @@ class FreeAgencyCommands(commands.Cog):
                 # Get current season
                 current_season = await get_current_season(db)
                 if current_season is None:
-                    await interaction.followup.send("❌ No active season found!")
+                    await interaction.followup.send("❌ No active season found!", ephemeral=True)
                     return
 
                 # Check if there's an existing period
@@ -928,43 +1007,13 @@ class FreeAgencyCommands(commands.Cog):
                     await interaction.followup.send(
                         f"📊 **Free Agency Status - Season {current_season}**\n\n"
                         f"**Status:** No active free agency period\n\n"
-                        f"Use `/freeagencyperiod` to start a free re-sign or bidding period."
+                        f"Use `/adminmenu` to start a free re-sign or bidding period.", ephemeral=True
                     )
                     return
 
                 # Build status message based on period status
                 if status == "resign":
-                    # Get teams that haven't confirmed
-                    cursor = await db.execute(
-                        """SELECT DISTINCT t.team_name
-                           FROM teams t
-                           JOIN players p ON t.team_id = p.team_id
-                           WHERE p.contract_expiry = ?
-                           AND t.team_id NOT IN (
-                               SELECT DISTINCT team_id
-                               FROM free_agency_resigns
-                               WHERE season_number = ? AND confirmed = 1
-                           )
-                           AND (
-                               SELECT COUNT(*)
-                               FROM players p2
-                               WHERE p2.team_id = t.team_id
-                               AND p2.contract_expiry = ?
-                           ) > 0""",
-                        (current_season, current_season, current_season)
-                    )
-                    unconfirmed_teams_raw = await cursor.fetchall()
-
-                    # Filter to only teams with allowance > 0
-                    unconfirmed_teams = []
-                    for (team_name,) in unconfirmed_teams_raw:
-                        cursor = await db.execute("SELECT team_id FROM teams WHERE team_name = ?", (team_name,))
-                        team_result = await cursor.fetchone()
-                        if team_result:
-                            team_id = team_result[0]
-                            allowance = await self.calculate_free_resign_allowance(db, team_id, current_season)
-                            if allowance > 0:
-                                unconfirmed_teams.append(team_name)
+                    unconfirmed_teams = [name for _, name, _ in await self.unconfirmed_resign_teams(db, current_season)]
 
                     if unconfirmed_teams:
                         teams_list = "\n• ".join(unconfirmed_teams)
@@ -972,14 +1021,14 @@ class FreeAgencyCommands(commands.Cog):
                             f"📊 **Free Agency Status - Season {current_season}**\n\n"
                             f"**Status:** Free Re-Sign Period (Active)\n\n"
                             f"**Teams awaiting confirmation ({len(unconfirmed_teams)}):**\n• {teams_list}\n\n"
-                            f"Once all teams confirm, you can start the bidding period."
+                            f"Once all teams confirm, you can start the bidding period.", ephemeral=True
                         )
                     else:
                         await interaction.followup.send(
                             f"📊 **Free Agency Status - Season {current_season}**\n\n"
                             f"**Status:** Free Re-Sign Period (Active)\n\n"
                             f"✅ All eligible teams have confirmed their free re-signs!\n\n"
-                            f"You can now start the bidding period."
+                            f"You can now start the bidding period.", ephemeral=True
                         )
 
                 elif status == "bidding":
@@ -995,7 +1044,7 @@ class FreeAgencyCommands(commands.Cog):
                         f"**Status:** Bidding Period (Active)\n\n"
                         f"**Total Bids:** {bid_count}\n\n"
                         f"Teams can use `/placebid` to bid on opposition free agents.\n"
-                        f"When ready, start the matching period."
+                        f"When ready, start the matching period.", ephemeral=True
                     )
 
                 elif status == "matching":
@@ -1016,25 +1065,25 @@ class FreeAgencyCommands(commands.Cog):
                             f"📊 **Free Agency Status - Season {current_season}**\n\n"
                             f"**Status:** Matching Period (Active)\n\n"
                             f"**Teams awaiting confirmation ({len(unconfirmed_teams)}):**\n• {teams_list}\n\n"
-                            f"Once all teams confirm, you can end the matching period."
+                            f"Once all teams confirm, you can end the matching period.", ephemeral=True
                         )
                     else:
                         await interaction.followup.send(
                             f"📊 **Free Agency Status - Season {current_season}**\n\n"
                             f"**Status:** Matching Period (Active)\n\n"
                             f"✅ All teams have confirmed their matching decisions!\n\n"
-                            f"You can now end the matching period to finalize player movements."
+                            f"You can now end the matching period to finalize player movements.", ephemeral=True
                         )
 
                 elif status == "completed":
                     await interaction.followup.send(
                         f"📊 **Free Agency Status - Season {current_season}**\n\n"
                         f"**Status:** Completed\n\n"
-                        f"Free agency for this season has been completed."
+                        f"Free agency for this season has been completed.", ephemeral=True
                     )
 
         except Exception as e:
-            await interaction.followup.send(f"❌ Error: {e}")
+            await interaction.followup.send(f"❌ Error: {e}", ephemeral=True)
 
     async def resend_free_resigns(self, interaction: discord.Interaction):
         """Resend free re-sign notifications without affecting existing data"""
@@ -1043,13 +1092,13 @@ class FreeAgencyCommands(commands.Cog):
                 # Get current season
                 current_season = await get_current_season(db)
                 if current_season is None:
-                    await interaction.followup.send("❌ No active season found!")
+                    await interaction.followup.send("❌ No active season found!", ephemeral=True)
                     return
 
                 # Check if there's an active resign period
                 status, _ = await get_fa_period_for_season(db, current_season)
                 if status != 'resign':
-                    await interaction.followup.send("❌ No active free re-sign period!")
+                    await interaction.followup.send("❌ No active free re-sign period!", ephemeral=True)
                     return
 
                 # Get all teams with free agents and calculate their allowances
@@ -1099,25 +1148,34 @@ class FreeAgencyCommands(commands.Cog):
                     except Exception as e:
                         print(f"Error resending notification to {team_name}: {e}")
 
-                await interaction.followup.send(f"✅ Resent free re-sign notifications to {notifications_sent} teams.")
+                await interaction.followup.send(f"✅ Resent free re-sign notifications to {notifications_sent} teams.", ephemeral=True)
 
         except Exception as e:
-            await interaction.followup.send(f"❌ Error: {e}")
+            await interaction.followup.send(f"❌ Error: {e}", ephemeral=True)
 
-    async def start_resign_period(self, interaction: discord.Interaction):
-        """Start the free re-sign period for free agency"""
+    async def start_resign_period(self, interaction: discord.Interaction, send=None):
+        """Start the free re-sign period for free agency. send(text) replaces
+        interaction.followup.send for its messages - /adminmenu passes one
+        so it can refresh itself instead of posting the confirmation."""
+        send = send or interaction.followup.send
         try:
             async with aiosqlite.connect(DB_PATH) as db:
                 # Get current season (active or offseason)
                 current_season = await get_current_season(db)
                 if current_season is None:
-                    await interaction.followup.send("❌ No active season found!")
+                    await send("❌ No active season found!")
+                    return
+
+                # Free agency only runs in the offseason
+                cursor = await db.execute("SELECT 1 FROM seasons WHERE status = 'active' LIMIT 1")
+                if await cursor.fetchone():
+                    await send("❌ Free agency can only be started in the offseason - end the season first.")
                     return
 
                 # Check if period already exists
                 existing_status, _ = await get_fa_period_for_season(db, current_season)
                 if existing_status:
-                    await interaction.followup.send(f"❌ Free agency period already exists for Season {current_season} (status: {existing_status})")
+                    await send(f"❌ Free agency period already exists for Season {current_season} (status: {existing_status})")
                     return
 
                 # Get free agents (only those with a team)
@@ -1129,7 +1187,7 @@ class FreeAgencyCommands(commands.Cog):
                 fa_count = (await cursor.fetchone())[0]
 
                 if fa_count == 0:
-                    await interaction.followup.send(f"❌ No free agents found for Season {current_season}!")
+                    await send(f"❌ No free agents found for Season {current_season}!")
                     return
 
                 # Create period with 'resign' status
@@ -1201,19 +1259,22 @@ class FreeAgencyCommands(commands.Cog):
                     response += f"⚠️ **Not notified:**\n" + "\n".join(skipped_teams[:20]) + "\n\n"
                 response += f"Once all teams have confirmed their free re-signs, you can start the bidding period."
 
-                await interaction.followup.send(response)
+                await send(response)
 
         except Exception as e:
-            await interaction.followup.send(f"❌ Error: {e}")
+            await send(f"❌ Error: {e}")
 
-    async def start_bidding_period(self, interaction: discord.Interaction):
-        """Start the bidding period for free agency"""
+    async def start_bidding_period(self, interaction: discord.Interaction, force=False):
+        """Start the bidding period for free agency. From the re-sign period,
+        teams yet to confirm their re-signs get a warning first, with a
+        Start Anyway button (_StartAnywayView) that calls back here
+        with force=True."""
         try:
             async with aiosqlite.connect(DB_PATH) as db:
                 # Get current season (active or offseason)
                 current_season = await get_current_season(db)
                 if current_season is None:
-                    await interaction.followup.send("❌ No active season found!")
+                    await interaction.followup.send("❌ No active season found!", ephemeral=True)
                     return
 
                 # Check if period already exists
@@ -1222,38 +1283,19 @@ class FreeAgencyCommands(commands.Cog):
                 if status:
                     # If period is in 'resign' status, transition to 'bidding'
                     if status == 'resign':
-                        # Check if all eligible teams have confirmed their free re-signs
-                        cursor = await db.execute(
-                            """SELECT DISTINCT t.team_id, t.team_name
-                               FROM teams t
-                               JOIN players p ON t.team_id = p.team_id
-                               WHERE p.contract_expiry = ?""",
-                            (current_season,)
-                        )
-                        teams_with_fas = await cursor.fetchall()
-
-                        pending_teams = []
-                        for team_id, team_name in teams_with_fas:
-                            # Calculate allowance
-                            allowance = await self.calculate_free_resign_allowance(db, team_id, current_season)
-
-                            if allowance > 0:
-                                # Check if they've confirmed
-                                cursor = await db.execute(
-                                    """SELECT COUNT(*) FROM free_agency_resigns
-                                       WHERE season_number = ? AND team_id = ? AND confirmed = 1""",
-                                    (current_season, team_id)
-                                )
-                                confirmed_count = (await cursor.fetchone())[0]
-
-                                if confirmed_count == 0:
-                                    pending_teams.append(team_name)
-
-                        if pending_teams:
+                        # Teams yet to confirm their free re-signs get a
+                        # warning, not a block - the admin can start anyway.
+                        pending_teams = await self.unconfirmed_resign_teams(db, current_season)
+                        if pending_teams and not force:
+                            team_list = " ".join(get_team_emoji_str(self.bot, emoji_id) or name
+                                                 for _, name, emoji_id in pending_teams)
                             await interaction.followup.send(
-                                f"❌ Cannot start bidding period yet!\n\n"
-                                f"**Teams that haven't confirmed free re-signs:**\n" +
-                                "\n".join(f"• {team}" for team in pending_teams)
+                                f"⚠️ **Not every team has confirmed its free re-signs yet:**\n{team_list}\n\n"
+                                f"Starting the bidding period now skips their re-signs - their free agents "
+                                f"go straight to bidding.",
+                                view=_StartAnywayView(self.start_bidding_period,
+                                                      "❌ Cancelled - the free re-sign period is still running."),
+                                ephemeral=True,
                             )
                             return
 
@@ -1280,10 +1322,10 @@ class FreeAgencyCommands(commands.Cog):
                             response += "⚠️ **Issue:**\n" + "\n".join(bidding_skipped[:20]) + "\n\n"
                         response += "Teams can now use `/placebid` to bid on opposition free agents."
 
-                        await interaction.followup.send(response)
+                        await interaction.followup.send(response, ephemeral=True)
                         return
                     else:
-                        await interaction.followup.send(f"❌ Free agency period already exists for Season {current_season} (status: {status})")
+                        await interaction.followup.send(f"❌ Free agency period already exists for Season {current_season} (status: {status})", ephemeral=True)
                         return
 
                 # No existing period - create new one with bidding status
@@ -1297,7 +1339,7 @@ class FreeAgencyCommands(commands.Cog):
                 fa_count = (await cursor.fetchone())[0]
 
                 if fa_count == 0:
-                    await interaction.followup.send(f"❌ No free agents found for Season {current_season}!")
+                    await interaction.followup.send(f"❌ No free agents found for Season {current_season}!", ephemeral=True)
                     return
 
                 # Create period
@@ -1316,29 +1358,46 @@ class FreeAgencyCommands(commands.Cog):
                     response += "⚠️ **Issue:**\n" + "\n".join(bidding_skipped[:20]) + "\n\n"
                 response += "Teams can now use `/placebid` to bid on opposition free agents."
 
-                await interaction.followup.send(response)
+                await interaction.followup.send(response, ephemeral=True)
 
         except Exception as e:
-            await interaction.followup.send(f"❌ Error: {e}")
+            await interaction.followup.send(f"❌ Error: {e}", ephemeral=True)
 
-    async def start_matching_period(self, interaction: discord.Interaction):
-        """End bidding, calculate winners, and start matching period"""
+    async def start_matching_period(self, interaction: discord.Interaction, force=False):
+        """End bidding, calculate winners, and start matching period. Teams
+        yet to confirm their bids get a warning first, with a Start Anyway
+        button that calls back here with force=True."""
         try:
             async with aiosqlite.connect(DB_PATH) as db:
                 # Get current season (active or offseason)
                 current_season = await get_current_season(db)
                 if current_season is None:
-                    await interaction.followup.send("❌ No active season found!")
+                    await interaction.followup.send("❌ No active season found!", ephemeral=True)
                     return
 
                 # Get period
                 status, auction_points = await get_fa_period_for_season(db, current_season)
                 if not status:
-                    await interaction.followup.send("❌ No free agency period found! Start bidding first.")
+                    await interaction.followup.send("❌ No free agency period found! Start bidding first.", ephemeral=True)
                     return
 
                 if status != 'bidding':
-                    await interaction.followup.send(f"❌ Period is not in bidding status (current: {status})")
+                    await interaction.followup.send(f"❌ Period is not in bidding status (current: {status})", ephemeral=True)
+                    return
+
+                # Teams yet to confirm their bids get a warning, not a
+                # block - the admin can start anyway.
+                pending_teams = await self.unconfirmed_bid_teams(db, current_season)
+                if pending_teams and not force:
+                    team_list = " ".join(get_team_emoji_str(self.bot, emoji_id) or name
+                                         for _, name, emoji_id in pending_teams)
+                    await interaction.followup.send(
+                        f"⚠️ **Not every team has confirmed its bids yet:**\n{team_list}\n\n"
+                        f"Starting the matching period now ends bidding - their bids stand as they are.",
+                        view=_StartAnywayView(self.start_matching_period,
+                                              "❌ Cancelled - the bidding period is still running."),
+                        ephemeral=True,
+                    )
                     return
 
                 # Get all free agents (only those with a team)
@@ -1350,7 +1409,7 @@ class FreeAgencyCommands(commands.Cog):
                 free_agents = await cursor.fetchall()
 
                 if not free_agents:
-                    await interaction.followup.send(f"❌ No valid free agents found (all free agents must have a team)!")
+                    await interaction.followup.send(f"❌ No valid free agents found (all free agents must have a team)!", ephemeral=True)
                     return
 
                 # Calculate winning bids for each player
@@ -1499,11 +1558,11 @@ class FreeAgencyCommands(commands.Cog):
                     f"✅ **Matching Period Started!**\n\n"
                     f"Winning bids calculated: {results_created}\n"
                     f"Notifications sent: {matching_messages_sent} teams with free agents\n\n"
-                    f"Teams can now match bids on their players."
+                    f"Teams can now match bids on their players.", ephemeral=True
                 )
 
         except Exception as e:
-            await interaction.followup.send(f"❌ Error: {e}")
+            await interaction.followup.send(f"❌ Error: {e}", ephemeral=True)
 
     async def resend_winning_bids_summary(self, interaction: discord.Interaction):
         """Resend the winning bids summary to auctions log channel"""
@@ -1512,26 +1571,26 @@ class FreeAgencyCommands(commands.Cog):
                 # Get current season
                 current_season = await get_current_season(db)
                 if current_season is None:
-                    await interaction.followup.send("❌ No active season found!")
+                    await interaction.followup.send("❌ No active season found!", ephemeral=True)
                     return
 
                 # Get period
                 status, _ = await get_fa_period_for_season(db, current_season)
                 if not status:
-                    await interaction.followup.send("❌ No free agency period found!")
+                    await interaction.followup.send("❌ No free agency period found!", ephemeral=True)
                     return
 
                 if status != 'matching':
-                    await interaction.followup.send(f"❌ Period is not in matching status (current: {status})")
+                    await interaction.followup.send(f"❌ Period is not in matching status (current: {status})", ephemeral=True)
                     return
 
                 # Resend winning bids summary
                 await self.log_winning_bids(db, current_season)
 
-                await interaction.followup.send("✅ Winning bids summary resent to auctions log channel!")
+                await interaction.followup.send("✅ Winning bids summary resent to auctions log channel!", ephemeral=True)
 
         except Exception as e:
-            await interaction.followup.send(f"❌ Error: {e}")
+            await interaction.followup.send(f"❌ Error: {e}", ephemeral=True)
 
     async def resend_matching_notifications(self, interaction: discord.Interaction):
         """Resend matching notifications to all teams with winning bids on their players"""
@@ -1540,17 +1599,17 @@ class FreeAgencyCommands(commands.Cog):
                 # Get current season
                 current_season = await get_current_season(db)
                 if current_season is None:
-                    await interaction.followup.send("❌ No active season found!")
+                    await interaction.followup.send("❌ No active season found!", ephemeral=True)
                     return
 
                 # Get period
                 status, auction_points = await get_fa_period_for_season(db, current_season)
                 if not status:
-                    await interaction.followup.send("❌ No free agency period found!")
+                    await interaction.followup.send("❌ No free agency period found!", ephemeral=True)
                     return
 
                 if status != 'matching':
-                    await interaction.followup.send(f"❌ Period is not in matching status (current: {status})")
+                    await interaction.followup.send(f"❌ Period is not in matching status (current: {status})", ephemeral=True)
                     return
 
                 # Resend to EVERY team with a free agent this season, not
@@ -1628,11 +1687,11 @@ class FreeAgencyCommands(commands.Cog):
                         print(f"Error sending matching message to {team_name}: {e}")
 
                 await interaction.followup.send(
-                    f"✅ Matching notifications resent to {matching_messages_sent} teams!"
+                    f"✅ Matching notifications resent to {matching_messages_sent} teams!", ephemeral=True
                 )
 
         except Exception as e:
-            await interaction.followup.send(f"❌ Error: {e}")
+            await interaction.followup.send(f"❌ Error: {e}", ephemeral=True)
 
     async def send_auction_summaries(self, db, season_number):
         """Send auction summary to each team's channel"""
@@ -1769,44 +1828,22 @@ class FreeAgencyCommands(commands.Cog):
                 # Get current season (active or offseason)
                 current_season = await get_current_season(db)
                 if current_season is None:
-                    await interaction.followup.send("❌ No active season found!")
+                    await interaction.followup.send("❌ No active season found!", ephemeral=True)
                     return
 
                 # Get period
                 status, auction_points = await get_fa_period_for_season(db, current_season)
                 if not status:
-                    await interaction.followup.send("❌ No free agency period found!")
+                    await interaction.followup.send("❌ No free agency period found!", ephemeral=True)
                     return
 
                 if status != 'matching':
-                    await interaction.followup.send(f"❌ Period is not in matching status (current: {status})")
+                    await interaction.followup.send(f"❌ Period is not in matching status (current: {status})", ephemeral=True)
                     return
 
-                # Check if all teams have confirmed their matches
-                # Get teams with winning bids on their players and check if they've confirmed
-                cursor = await db.execute(
-                    """SELECT DISTINCT t.team_id, t.team_name
-                       FROM free_agency_results r
-                       JOIN teams t ON r.original_team_id = t.team_id
-                       WHERE r.season_number = ? AND r.winning_team_id IS NOT NULL""",
-                    (current_season,)
-                )
-                teams_with_bids = await cursor.fetchall()
-
-                # Check which teams haven't confirmed
-                unconfirmed_teams = []
-                for team_id, team_name in teams_with_bids:
-                    # Check if this team has any unconfirmed results (confirmed_at IS NULL)
-                    cursor = await db.execute(
-                        """SELECT COUNT(*) FROM free_agency_results
-                           WHERE season_number = ? AND original_team_id = ?
-                           AND winning_team_id IS NOT NULL AND confirmed_at IS NULL""",
-                        (current_season, team_id)
-                    )
-                    unconfirmed_count = (await cursor.fetchone())[0]
-
-                    if unconfirmed_count > 0:
-                        unconfirmed_teams.append(team_name)
+                # Every team with a winning bid on one of its players must
+                # have confirmed its matching decisions first.
+                unconfirmed_teams = [name for _, name, _ in await self.unconfirmed_match_teams(db, current_season)]
 
                 # If there are unconfirmed teams, don't allow ending the matching period
                 if unconfirmed_teams:
@@ -1814,7 +1851,7 @@ class FreeAgencyCommands(commands.Cog):
                     await interaction.followup.send(
                         f"❌ Cannot end matching period!\n\n"
                         f"The following teams have not confirmed their bid matches:\n• {team_list}\n\n"
-                        f"All teams must confirm their matching decisions before the period can end."
+                        f"All teams must confirm their matching decisions before the period can end.", ephemeral=True
                     )
                     return
 
@@ -2073,10 +2110,10 @@ class FreeAgencyCommands(commands.Cog):
                 )
                 await db.commit()
 
-                await interaction.followup.send(message)
+                await interaction.followup.send(message, ephemeral=True)
 
         except Exception as e:
-            await interaction.followup.send(f"❌ Error: {e}")
+            await interaction.followup.send(f"❌ Error: {e}", ephemeral=True)
 
     async def build_contract_status_embed(self, db, team_id, team_name, emoji_id=None):
         """The contract-status embed for one team, grouped by contract
@@ -2205,6 +2242,7 @@ class FreeAgencyHubView(discord.ui.View):
         self.bids = []
         self.remaining_points = None
         self.winning_bids = []
+        self.bids_confirmed = False
         self.band_for = lambda age, ovr: None  # set by build()
 
     async def build(self, db):
@@ -2239,6 +2277,7 @@ class FreeAgencyHubView(discord.ui.View):
             )
             self.bids = await cursor.fetchall()
             self.remaining_points = self.max_points - sum(bid[2] for bid in self.bids)
+            self.bids_confirmed = await bids_confirmed(db, self.season_number, self.team_id)
 
         elif self.team_id is not None and self.period_status == 'matching':
             cursor = await db.execute(
@@ -2291,7 +2330,7 @@ class FreeAgencyHubView(discord.ui.View):
                 btn.callback = self.open_resigns_callback
                 self.add_item(btn)
             elif self.period_status == 'bidding':
-                btn = discord.ui.Button(label="💰 Withdraw Bids", style=discord.ButtonStyle.primary, row=0)
+                btn = discord.ui.Button(label="💰 View Current Bids", style=discord.ButtonStyle.primary, row=0)
                 btn.callback = self.open_bids_callback
                 self.add_item(btn)
             elif self.period_status == 'matching':
@@ -2370,7 +2409,11 @@ class FreeAgencyHubView(discord.ui.View):
                 embed.add_field(name=f"Your Active Bids ({len(self.bids)})", value="\n".join(bid_lines), inline=False)
             else:
                 embed.add_field(name="Your Active Bids", value="*No active bids*", inline=False)
-            embed.set_footer(text="Use /placebid to bid on opposition players.")
+            if self.bids_confirmed:
+                embed.add_field(name="​", value="✅ **Bids confirmed**", inline=False)
+                embed.set_footer(text="Your bids are locked in - use 'Edit Bids' in View Current Bids to make changes.")
+            else:
+                embed.set_footer(text="Use /placebid to bid on opposition players, then confirm them in View Current Bids.")
 
         elif self.period_status == 'matching':
             embed.add_field(
@@ -2427,7 +2470,8 @@ class FreeAgencyHubView(discord.ui.View):
     async def open_bids_callback(self, interaction: discord.Interaction):
         view = AuctionsMenuView(
             self.bot, self.team_id, self.team_name, self.bids, self.remaining_points,
-            self.max_points, self.season_number, self.period_status, hub=self, emoji_id=self.emoji_id
+            self.max_points, self.season_number, self.period_status, hub=self, emoji_id=self.emoji_id,
+            confirmed=self.bids_confirmed
         )
         embed = view.create_embed()
         await interaction.response.edit_message(embed=embed, view=view)
@@ -2533,7 +2577,7 @@ class FreeAgencyHubView(discord.ui.View):
             file = await cog.build_compensation_chart_file(db)
         if file is None:
             await interaction.response.send_message(
-                "❌ No compensation chart data found! Use `/migratedb` to initialize.", ephemeral=True
+                "❌ No compensation chart data found - it comes with an imported database (`/importdb`).", ephemeral=True
             )
             return
         async def fresh_chart():
@@ -3246,9 +3290,14 @@ class AuctionsMenuView(discord.ui.View):
     displaying bids/points and decides when to open this, so the
     resign/matching launch buttons this view used to carry (back when it
     doubled as its own phase-aware home screen under the old /auctionsmenu)
-    are gone; a Back to Hub button replaces them)."""
+    are gone; a Back to Hub button replaces them).
+
+    Confirm Bids locks the team's bids in (a free_agency_bid_confirmations
+    row - /placebid and withdrawing are refused while it exists) and logs
+    it; Edit Bids removes it again. Works the same as confirming free
+    re-signs (FreeResignSelectionView)."""
     def __init__(self, bot, team_id, team_name, bids, remaining_points, max_points, season_number, period_status,
-                 hub=None, emoji_id=None):
+                 hub=None, emoji_id=None, confirmed=False):
         super().__init__(timeout=180)
         self.bot = bot
         self.team_id = team_id
@@ -3261,6 +3310,7 @@ class AuctionsMenuView(discord.ui.View):
         self.hub = hub
         self.emoji_id = emoji_id
         self.selected_bid_ids = []  # Store selected bids for withdrawal
+        self.confirmed = confirmed
 
         self.update_buttons()
 
@@ -3268,8 +3318,9 @@ class AuctionsMenuView(discord.ui.View):
         """Update all buttons based on current state"""
         self.clear_items()
 
-        # Add dropdown to withdraw bids (only during bidding period and if there are bids)
-        if self.period_status == 'bidding' and self.bids:
+        # Add dropdown to withdraw bids (only during bidding period, if there
+        # are bids and they aren't locked in)
+        if self.period_status == 'bidding' and self.bids and not self.confirmed:
             options = []
             for bid_id, player_id, amount, player_name, pos, age, ovr, team_name_player, emoji_id in self.bids[:25]:
                 options.append(
@@ -3309,8 +3360,21 @@ class AuctionsMenuView(discord.ui.View):
             withdraw_button.callback = self.withdraw_callback
             self.add_item(withdraw_button)
 
+        if self.period_status == 'bidding':
+            if self.confirmed:
+                self.add_item(discord.ui.Button(label=f"✓ Bids Confirmed ({len(self.bids)})",
+                                                style=discord.ButtonStyle.success, disabled=True, row=1))
+                edit_button = discord.ui.Button(label="Edit Bids", style=discord.ButtonStyle.secondary, row=1)
+                edit_button.callback = self.edit_bids_callback
+                self.add_item(edit_button)
+            else:
+                confirm_button = discord.ui.Button(label=f"Confirm Bids ({len(self.bids)})",
+                                                   style=discord.ButtonStyle.primary, row=1)
+                confirm_button.callback = self.confirm_bids_callback
+                self.add_item(confirm_button)
+
         # Add refresh + back-to-hub buttons on the next free row
-        button_row = 2 if self.period_status == 'bidding' and self.bids else 1
+        button_row = 2
         refresh_button = discord.ui.Button(
             label="Refresh",
             style=discord.ButtonStyle.secondary,
@@ -3336,7 +3400,7 @@ class AuctionsMenuView(discord.ui.View):
         embed = discord.Embed(
             title=f"{emoji_str}Free Agency Auction",
             description=f"**Status:** {self.period_status.title()}",
-            color=discord.Color.blue()
+            color=discord.Color.green() if self.confirmed else discord.Color.blue()
         )
 
         embed.add_field(
@@ -3365,8 +3429,65 @@ class AuctionsMenuView(discord.ui.View):
                 inline=False
             )
 
-        embed.set_footer(text="Select bids from dropdown, then click 'Withdraw Selected Bids' • Click Refresh to update")
+        if self.confirmed:
+            embed.set_footer(text="✓ Confirmed - Use 'Edit Bids' to make changes")
+        else:
+            embed.set_footer(text="Withdraw bids with the dropdown • Click 'Confirm Bids' once you're done bidding")
         return embed
+
+    def _rebuilt(self, confirmed):
+        """A fresh copy of this menu with the given confirmation state."""
+        return AuctionsMenuView(
+            self.bot, self.team_id, self.team_name, self.bids, self.remaining_points, self.max_points,
+            self.season_number, self.period_status, hub=self.hub, emoji_id=self.emoji_id, confirmed=confirmed)
+
+    async def confirm_bids_callback(self, interaction: discord.Interaction):
+        """Locks in this team's bids and logs them."""
+        try:
+            async with aiosqlite.connect(DB_PATH) as db:
+                status, _ = await get_fa_period_for_season(db, self.season_number)
+                if status != 'bidding':
+                    await interaction.response.send_message("❌ The bidding period is over.", ephemeral=True)
+                    return
+                await db.execute(
+                    """INSERT OR REPLACE INTO free_agency_bid_confirmations (season_number, team_id)
+                       VALUES (?, ?)""",
+                    (self.season_number, self.team_id)
+                )
+                await db.commit()
+
+                # Log to bot logs channel (best-effort - must not mask the confirmation above)
+                try:
+                    log_channel = await self.bot.get_cog('FreeAgencyCommands').get_bot_logs_channel(db)
+                    if log_channel:
+                        emoji_str = get_team_emoji_str(self.bot, self.emoji_id)
+                        await log_channel.send(f"✅ {emoji_str}**{self.team_name}** confirmed their bids "
+                                               f"({interaction.user.mention})")
+                except Exception as e:
+                    print(f"Failed to log bid confirmation to bot logs channel: {e}")
+
+            new_view = self._rebuilt(True)
+            await interaction.response.edit_message(embed=new_view.create_embed(), view=new_view)
+        except Exception as e:
+            await interaction.response.send_message(f"❌ Error: {e}", ephemeral=True)
+
+    async def edit_bids_callback(self, interaction: discord.Interaction):
+        """Unlocks this team's bids so it can keep bidding."""
+        try:
+            async with aiosqlite.connect(DB_PATH) as db:
+                status, _ = await get_fa_period_for_season(db, self.season_number)
+                if status != 'bidding':
+                    await interaction.response.send_message("❌ The bidding period is over.", ephemeral=True)
+                    return
+                await db.execute(
+                    "DELETE FROM free_agency_bid_confirmations WHERE season_number = ? AND team_id = ?",
+                    (self.season_number, self.team_id)
+                )
+                await db.commit()
+            new_view = self._rebuilt(False)
+            await interaction.response.edit_message(embed=new_view.create_embed(), view=new_view)
+        except Exception as e:
+            await interaction.response.send_message(f"❌ Error: {e}", ephemeral=True)
 
     async def select_bids_callback(self, interaction: discord.Interaction):
         """Handle bid selection from dropdown"""
@@ -3391,6 +3512,9 @@ class AuctionsMenuView(discord.ui.View):
             selected_bid_ids = self.selected_bid_ids
 
             async with aiosqlite.connect(DB_PATH) as db:
+                if await bids_confirmed(db, self.season_number, self.team_id):
+                    await interaction.response.send_message(BIDS_CONFIRMED_MESSAGE, ephemeral=True)
+                    return
                 # Delete the selected bids
                 for bid_id in selected_bid_ids:
                     await db.execute(
@@ -3466,13 +3590,10 @@ class AuctionsMenuView(discord.ui.View):
                 status, _ = await get_fa_period_for_season(db, self.season_number)
                 if status:
                     self.period_status = status
+                confirmed = await bids_confirmed(db, self.season_number, self.team_id)
 
             # Recreate view with new buttons
-            new_view = AuctionsMenuView(
-                self.bot, self.team_id, self.team_name,
-                self.bids, self.remaining_points, self.max_points, self.season_number, self.period_status,
-                hub=self.hub, emoji_id=self.emoji_id
-            )
+            new_view = self._rebuilt(confirmed)
             embed = new_view.create_embed()
             await interaction.response.edit_message(embed=embed, view=new_view)
 
@@ -3693,6 +3814,36 @@ class FreeResignSelectionView(discord.ui.View):
             embed.set_footer(text="✓ Confirmed - Use 'Edit Selections' to make changes")
 
         return embed
+
+
+class _StartAnywayView(discord.ui.View):
+    """On the warning given when teams haven't confirmed yet - their free
+    re-signs (start_bidding_period) or their bids (start_matching_period):
+    Start Anyway calls start(interaction, force=True) regardless."""
+
+    def __init__(self, start, cancelled_text):
+        super().__init__(timeout=300)
+        self.start = start
+        self.cancelled_text = cancelled_text
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if await is_admin_user(interaction):
+            return True
+        await interaction.response.send_message("❌ You don't have permission to do that.", ephemeral=True)
+        return False
+
+    @discord.ui.button(label="Start Anyway", style=discord.ButtonStyle.danger)
+    async def start_anyway(self, interaction: discord.Interaction, button: discord.ui.Button):
+        for item in self.children:
+            item.disabled = True
+        await interaction.response.edit_message(view=self)
+        await self.start(interaction, force=True)
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        for item in self.children:
+            item.disabled = True
+        await interaction.response.edit_message(content=self.cancelled_text, view=self)
 
 
 async def setup(bot):

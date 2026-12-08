@@ -110,7 +110,7 @@ class DraftCommands(commands.Cog):
         except Exception:
             return []
 
-    @app_commands.command(name="createcustomdraft", description="[ADMIN] Create a custom draft, ordered by the active season's current ladder")
+    @app_commands.command(name="createcustomdraft", description="[ADMIN] Create a custom draft, ordered by the current (or just-finished) season's ladder")
     @app_commands.describe(
         draft_name="Custom draft name",
         rounds="Number of rounds (default: 4)",
@@ -148,17 +148,23 @@ class DraftCommands(commands.Cog):
                 # order - see update_indicative_draft_order in
                 # season_commands.py, which only ever touches a draft with
                 # a real season_number).
+                # In the offseason it's the season just finished - the
+                # offseason belongs to that season, so its ladder is final.
                 cursor = await db.execute(
-                    "SELECT season_id FROM seasons WHERE status = 'active' LIMIT 1"
+                    """SELECT season_id, status FROM seasons WHERE status IN ('active', 'offseason')
+                       ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END LIMIT 1"""
                 )
-                active_season = await cursor.fetchone()
-                if not active_season:
+                ladder_season = await cursor.fetchone()
+                if not ladder_season:
                     await interaction.followup.send(
-                        "❌ No active season! A custom draft's order is based on the active season's current ladder.",
+                        "❌ No season to take the ladder from! A custom draft's order is based on the current "
+                        "season's ladder (or, in the offseason, the season just finished).",
                         ephemeral=True
                     )
                     return
-                season_id = active_season[0]
+                season_id, season_status = ladder_season
+                ladder_label = ("the active season's current ladder" if season_status == "active"
+                                else "the just-finished season's final ladder")
 
                 cursor = await db.execute(
                     "SELECT team_id, team_name FROM teams WHERE team_name != 'Draft Pool' ORDER BY team_name"
@@ -175,7 +181,7 @@ class DraftCommands(commands.Cog):
                 ranked_team_ids = [row[0] for row in await cursor.fetchall()]
                 if not ranked_team_ids:
                     await interaction.followup.send(
-                        "❌ The active season has no ladder yet - simulate at least one round first.",
+                        "❌ That season has no ladder yet - simulate at least one round first.",
                         ephemeral=True
                     )
                     return
@@ -210,7 +216,7 @@ class DraftCommands(commands.Cog):
                 message = f"✅ **Custom Draft Created: {draft_name}**\n\n"
                 message += f"**Rounds:** {rounds}\n"
                 message += f"**Rookie Contract:** {rookie_contract_years} years\n"
-                message += f"**Order set from:** the active season's current ladder\n"
+                message += f"**Order set from:** {ladder_label}\n"
                 message += f"  1st: {first_place_team}\n  ...\n  {len(ranked_team_ids)}th: {last_place_team}\n\n"
                 message += f"**First pick:** {last_place_team} (last place)\n"
                 message += f"\nUse `/draftorder \"{draft_name}\"` to view the full draft order."
@@ -405,24 +411,10 @@ class DraftCommands(commands.Cog):
             await interaction.followup.send("❌ You don't have permission to use this command.", ephemeral=True)
             return
 
-        async with aiosqlite.connect(DB_PATH) as db:
-            cursor = await db.execute(
-                """SELECT draft_id, draft_name, season_number, status, rounds, rookie_contract_years
-                   FROM drafts WHERE draft_name = ?""",
-                (draft_name,)
-            )
-            draft = await cursor.fetchone()
-            if not draft:
-                await interaction.followup.send(
-                    f"❌ Draft '{draft_name}' not found!", ephemeral=True
-                )
-                return
-
-            teams = await fetch_teams_for_dropdown(db)
-
-            view = EditDraftView(self.bot, draft, teams)
-            await view.refresh(db)
-
+        view = await build_edit_draft_view(self.bot, draft_name)
+        if view is None:
+            await interaction.followup.send(f"❌ Draft '{draft_name}' not found!", ephemeral=True)
+            return
         await interaction.followup.send(embed=view.create_embed(), view=view, ephemeral=True)
 
     @app_commands.command(name="drafthand", description="View a team's draft picks")
@@ -693,7 +685,7 @@ class DraftCommands(commands.Cog):
                     await interaction.followup.send(
                         f"❌ Draft '{draft_name}' is not ready yet (status: {status})!\n"
                         f"A season-linked draft's order is set automatically once its season starts; "
-                        f"a custom draft's order is set at creation via `/createcustomdraft`.",
+                        f"a custom draft's order is set at creation (`/adminmenu` → Draft → Create Custom Draft).",
                         ephemeral=True
                     )
                     return
@@ -702,7 +694,7 @@ class DraftCommands(commands.Cog):
                 if panel is None:
                     await interaction.followup.send(
                         "❌ No admin controls channel is set to post the control panel in - set one with "
-                        "`/config`, then run `/livedraft` again.",
+                        "`/config`, then press Start Live Draft in `/adminmenu` again.",
                         ephemeral=True
                     )
                     return
@@ -2885,14 +2877,36 @@ async def _renumber_draft_picks(db, draft_id):
         )
 
 
+async def build_edit_draft_view(bot, draft_name, on_back=None):
+    """A ready-to-show EditDraftView for this draft, or None if there's no
+    such draft. on_back: see EditDraftView."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute(
+            """SELECT draft_id, draft_name, season_number, status, rounds, rookie_contract_years
+               FROM drafts WHERE draft_name = ?""",
+            (draft_name,)
+        )
+        draft = await cursor.fetchone()
+        if not draft:
+            return None
+        teams = await fetch_teams_for_dropdown(db)
+        view = EditDraftView(bot, draft, teams, on_back=on_back)
+        await view.refresh(db)
+    return view
+
+
 class EditDraftView(discord.ui.View):
     """Main /editdraft menu: shows the draft's settings and its picks, with
     buttons for each kind of edit. Every edit re-queries and re-renders this
-    same message, so the admin always sees the current state."""
+    same message, so the admin always sees the current state.
 
-    def __init__(self, bot, draft, teams):
+    on_back(interaction): if given, a Back button calls it to leave the
+    editor - /adminmenu uses it to return to its Draft submenu."""
+
+    def __init__(self, bot, draft, teams, on_back=None):
         super().__init__(timeout=600)
         self.bot = bot
+        self.on_back = on_back
         (self.draft_id, self.draft_name, self.season_number,
          self.status, self.rounds, self.rookie_contract_years) = draft
         self.teams = teams                                  # [(team_id, team_name, emoji_id)]
@@ -2985,6 +2999,37 @@ class EditDraftView(discord.ui.View):
             self.add_item(remove)
 
         add_page_buttons(self, self.page, self.total_pages, self._go_to_page, row=1, count_label="Round")
+
+        # Only a custom draft that hasn't started can be deleted - a National
+        # Draft is tied to its season (season_number set) and made
+        # automatically, and a running or finished draft is history.
+        if not self.season_number and self.status not in ('in_progress', 'completed'):
+            delete = discord.ui.Button(label="🗑️ Delete Draft", style=discord.ButtonStyle.danger, row=2)
+            delete.callback = self._delete_draft
+            self.add_item(delete)
+
+        if self.on_back is not None:
+            back = discord.ui.Button(label="◀ Back", style=discord.ButtonStyle.secondary, row=2)
+            back.callback = self._back
+            self.add_item(back)
+
+    async def _delete_draft(self, interaction: discord.Interaction):
+        """Asks first (see _ConfirmDeleteDraftView)."""
+        async with aiosqlite.connect(DB_PATH) as db:
+            await self.refresh(db)
+        if self.season_number:
+            await interaction.response.send_message("❌ A National Draft can't be deleted.", ephemeral=True)
+            return
+        if self.status in ('in_progress', 'completed'):
+            await interaction.response.send_message(
+                f"❌ **{self.draft_name}** has already started, so it can't be deleted.", ephemeral=True)
+            return
+        view = _ConfirmDeleteDraftView(self)
+        await interaction.response.edit_message(embed=view.embed(), view=view)
+
+    async def _back(self, interaction: discord.Interaction):
+        self.stop()
+        await self.on_back(interaction)
 
     def create_embed(self):
         embed = discord.Embed(
@@ -3197,6 +3242,63 @@ class EditDraftSettingsModal(discord.ui.Modal, title="Edit Draft Settings"):
             await self.parent_view.refresh_and_report(interaction, note)
         else:
             await self.parent_view.rerender(interaction)
+
+
+class _ConfirmDeleteDraftView(discord.ui.View):
+    """Confirms deleting a custom draft that hasn't started: the draft, its
+    picks and its rewind snapshots are removed. (A custom draft's picks are
+    never traded or used for compensation, so nothing else points at them.)"""
+
+    def __init__(self, editor):
+        super().__init__(timeout=300)
+        self.editor = editor
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return await is_admin_user(interaction)
+
+    def embed(self):
+        editor = self.editor
+        description = (f"Delete **{editor.draft_name}**? Its {len(editor.picks)} pick(s) are deleted with it. "
+                       "This can't be undone.")
+        return discord.Embed(title="🗑️ Delete Draft", description=description, color=discord.Color.red())
+
+    @discord.ui.button(label="Delete Draft", style=discord.ButtonStyle.danger)
+    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
+        editor = self.editor
+        async with aiosqlite.connect(DB_PATH) as db:
+            cursor = await db.execute("SELECT season_number, status FROM drafts WHERE draft_id = ?",
+                                      (editor.draft_id,))
+            row = await cursor.fetchone()
+            if row is None:
+                problem = "it's already been deleted."
+            elif row[0]:
+                problem = "a National Draft can't be deleted."
+            elif row[1] in ('in_progress', 'completed'):
+                problem = "it's already started."
+            else:
+                problem = None
+            if problem:
+                await interaction.response.send_message(f"❌ Couldn't delete **{editor.draft_name}** - {problem}",
+                                                        ephemeral=True)
+                return
+            await db.execute("DELETE FROM draft_picks WHERE draft_id = ?", (editor.draft_id,))
+            await db.execute("DELETE FROM draft_snapshots WHERE draft_id = ?", (editor.draft_id,))
+            await db.execute("DELETE FROM drafts WHERE draft_id = ?", (editor.draft_id,))
+            await db.commit()
+        self.stop()
+        editor.stop()
+        if editor.on_back is not None:
+            await editor.on_back(interaction)
+            await interaction.followup.send(f"✅ Deleted **{editor.draft_name}**.", ephemeral=True)
+        else:
+            await interaction.response.edit_message(
+                embed=discord.Embed(description=f"✅ Deleted **{editor.draft_name}**.", color=discord.Color.green()),
+                view=None)
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.stop()
+        await interaction.response.edit_message(embed=self.editor.create_embed(), view=self.editor)
 
 
 class _ConfirmRoundCullView(discord.ui.View):

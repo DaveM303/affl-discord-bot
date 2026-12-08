@@ -14,6 +14,10 @@ from match_sim import INJURY_DIAGNOSES, REPORT_REASONS
 # immediately after the last regular-season round (no pre-finals bye). Each
 # entry is the WEEK-level label (used for round headers/panel titles) - see
 # FINALS_SLOT_LABELS below for each individual MATCH's own full name.
+# A season's length when none has been set (see the fixture generator's
+# Season Length form).
+DEFAULT_SEASON_ROUNDS = 24
+
 FINALS_ROUNDS = [
     "Wildcard Finals",
     "Qualifying & Elimination Finals",
@@ -42,6 +46,34 @@ FINALS_SLOT_LABELS = {
     "PF2": "Preliminary Final 2",
     "GF": "Grand Final",
 }
+
+# Short names for the FINALS_ROUNDS weeks, in the same order - typed into
+# the Go to Round forms (see parse_round_input).
+FINALS_ROUND_ABBREVIATIONS = ["WC", "QE", "SF", "PF", "GF"]
+ROUND_INPUT_LABEL = "Round number, or " + "/".join(FINALS_ROUND_ABBREVIATIONS)
+
+
+def round_input_text(round_num, regular_season_rounds):
+    """How a round is written in a Go to Round form: its number, or its
+    finals abbreviation ("GF")."""
+    if round_num <= regular_season_rounds:
+        return str(round_num)
+    index = round_num - regular_season_rounds - 1
+    return FINALS_ROUND_ABBREVIATIONS[index] if index < len(FINALS_ROUND_ABBREVIATIONS) else str(round_num)
+
+
+def parse_round_input(text, regular_season_rounds):
+    """The round a Go to Round form's text means - a round number, a finals
+    abbreviation ("gf") or a finals week's full name - or None."""
+    text = text.strip()
+    if text.isdigit():
+        return int(text)
+    lowered = text.lower()
+    for i, (abbreviation, name) in enumerate(zip(FINALS_ROUND_ABBREVIATIONS, FINALS_ROUNDS)):
+        if lowered in (abbreviation.lower(), name.lower()):
+            return regular_season_rounds + i + 1
+    return None
+
 
 def get_round_name(round_num, regular_season_rounds):
     """Get the name for a given round number"""
@@ -533,8 +565,11 @@ async def _generate_finals_round(db, season_id, next_round_num, regular_rounds):
 
     # Inserted in play order, so lists ordered by match_id show them that
     # way (as /generatefixture does for the regular season).
-    cursor = await db.execute("SELECT team_id, crowd_draw FROM team_grounds")
-    crowd_draw = dict(await cursor.fetchall())
+    # How big a crowd each team draws, for the prime-time slots - from the
+    # ground rules' team groups (fixture_rules.crowd_draw).
+    from fixture_rules import crowd_draw as rules_crowd_draw
+    cursor = await db.execute("SELECT team_id, team_name FROM teams")
+    crowd_draw = {team_id: rules_crowd_draw(name) for team_id, name in await cursor.fetchall()}
     for slot_code, home_team_id, away_team_id, timeslot in finals_timeslots(matches, crowd_draw):
         await _insert_finals_match(db, season_id, next_round_num, slot_code, home_team_id, away_team_id, timeslot)
     await db.commit()
@@ -775,6 +810,7 @@ async def post_round_summaries(bot, db, season_id, season_number, current_round,
     current_round (the round that just ended, matching an injury's own
     injury_round) so that player's line is still bolded as new."""
     from commands.injury_commands import build_injury_suspension_list
+    from commands.match_commands import format_match_result_line
 
     position_by_team = {row.team_id: i for i, row in enumerate(ranked_ladder, start=1)}
     round_display = get_round_name(current_round, regular_rounds) if current_round > 0 else "Offseason"
@@ -799,10 +835,13 @@ async def post_round_summaries(bot, db, season_id, season_number, current_round,
     )
     slot_by_match = dict(await cursor.fetchall())
 
+    # For the "Next up" line in the finals (see next_up_line) - who's out.
+    eliminated_team_ids = (await get_eliminated_finals_team_ids(db, season_id)
+                           if next_round_num > regular_rounds else set())
+
     for match_id, home_team_id, away_team_id, home_score, away_score, home_name, home_emoji_id, away_name, away_emoji_id in matches:
         home_emoji = get_team_emoji_str(bot, home_emoji_id)
         away_emoji = get_team_emoji_str(bot, away_emoji_id)
-        margin = abs(home_score - away_score)
 
         cursor = await db.execute(
             """SELECT pms.team_id, p.name, pms.goals, pms.behinds, pms.best_fairest_votes
@@ -828,15 +867,20 @@ async def post_round_summaries(bot, db, season_id, season_number, current_round,
 
             if own_score > opp_score:
                 color = discord.Color.green()
-                margin_note = f"won by {margin}"
             elif opp_score > own_score:
                 color = discord.Color.red()
-                margin_note = f"lost by {margin}"
             else:
                 color = discord.Color.greyple()
-                margin_note = "match drawn"
 
-            result_line = f"{home_emoji}{home_score} - {away_score}{away_emoji} ({margin_note})"
+            # Same result line as the Match Centre - "{home} 11.14 (80) DEF BY
+            # {away} 19.8 (122)". Goals come from the player rows (always
+            # credited to someone); behinds are worked out from the match
+            # score, since rushed behinds aren't credited to any player.
+            home_goals = sum(row[2] for row in stat_rows if row[0] == home_team_id)
+            away_goals = sum(row[2] for row in stat_rows if row[0] == away_team_id)
+            result_line = format_match_result_line(home_emoji, away_emoji,
+                                                   home_goals, home_score - home_goals * 6,
+                                                   away_goals, away_score - away_goals * 6)
 
             # Ladder position only shown for a regular-season round - the
             # competitive ladder is frozen once finals start (see the
@@ -892,6 +936,10 @@ async def post_round_summaries(bot, db, season_id, season_number, current_round,
                 description += stat_lines_text
             if injury_lines:
                 description += "\n\n" + "\n".join(injury_lines)
+            next_up = await next_up_line(bot, db, season_id, team_id, next_round_num, regular_rounds,
+                                         total_rounds, eliminated_team_ids)
+            if next_up:
+                description += "\n\n" + next_up
 
             team_emoji_str = get_team_emoji_str(bot, emoji_id)
             embed = discord.Embed(
@@ -912,6 +960,42 @@ async def post_round_summaries(bot, db, season_id, season_number, current_round,
             for team_id in (home_id, away_id)
         },
     )
+
+
+async def next_up_line(bot, db, season_id, team_id, next_round_num, regular_rounds, total_rounds,
+                       eliminated_team_ids=None):
+    """A round summary's last line - the team's next match: "**Next up:**
+    {emoji} {opponent} @ {ground} (Home/Away)", or "**Next up:** BYE" with
+    no match next round. None once its season is over: past the Grand
+    Final, or (in the finals) missed out or knocked out. A finals week is
+    drawn before the summaries post (see advance_to_next_round), so its
+    opponent is already known. eliminated_team_ids: pass a precomputed set
+    to save re-querying it for every team."""
+    if next_round_num > total_rounds:
+        return None
+    cursor = await db.execute(
+        """SELECT m.home_team_id, COALESCE(NULLIF(g.abbreviation, ''), m.ground),
+                  h.team_name, h.emoji_id, a.team_name, a.emoji_id
+           FROM matches m
+           JOIN teams h ON m.home_team_id = h.team_id
+           JOIN teams a ON m.away_team_id = a.team_id
+           LEFT JOIN grounds g ON g.name = m.ground COLLATE NOCASE
+           WHERE m.season_id = ? AND m.round_number = ? AND (m.home_team_id = ? OR m.away_team_id = ?)
+           ORDER BY m.match_id LIMIT 1""",
+        (season_id, next_round_num, team_id, team_id))
+    match = await cursor.fetchone()
+    if match is None:
+        if next_round_num > regular_rounds:
+            if eliminated_team_ids is None:
+                eliminated_team_ids = await get_eliminated_finals_team_ids(db, season_id)
+            if team_id in eliminated_team_ids:
+                return None
+        return "**Next up:** BYE"
+    home_id, ground, home_name, home_emoji, away_name, away_emoji = match
+    is_home = home_id == team_id
+    opponent, opponent_emoji = (away_name, away_emoji) if is_home else (home_name, home_emoji)
+    at = f" @ {ground}" if ground else ""
+    return f"**Next up:** {get_team_emoji_str(bot, opponent_emoji)}{opponent}{at} ({'Home' if is_home else 'Away'})"
 
 
 async def _post_bye_round_summaries(bot, db, season_id, current_round, regular_rounds,
@@ -960,6 +1044,12 @@ async def _post_bye_round_summaries(bot, db, season_id, current_round, regular_r
         description = "**BYE** - no match this round."
         if injury_lines:
             description += "\n\n" + "\n".join(injury_lines)
+        # eliminated_team_ids is only filled in once finals have started - at
+        # the last regular round, let next_up_line work out who missed out.
+        next_up = await next_up_line(bot, db, season_id, team_id, next_round_num, regular_rounds,
+                                     total_rounds, eliminated_team_ids if current_round > regular_rounds else None)
+        if next_up:
+            description += "\n\n" + next_up
 
         team_emoji_str = get_team_emoji_str(bot, emoji_id)
         # No box-score button (no match), but the team still plays next
@@ -1237,6 +1327,77 @@ async def build_ladder_image_files(bot, db, ranked_ladder):
     return files
 
 
+async def build_round_fixtures_embed(bot, db, season_id, season_number, round_number, regular_rounds):
+    """A round's fixture as one embed, in play order: each game's timeslot
+    in a fixed-width code span (so the team emojis line up, as in the
+    Fixture Generator), the teams, ground and match name - plus, in a
+    regular round, any team without a game. None if the round has no
+    fixture."""
+    import fixture_generator as fg
+    cursor = await db.execute(
+        """SELECT m.timeslot, h.team_name, h.emoji_id, a.team_name, a.emoji_id, COALESCE(NULLIF(g.abbreviation, ''), m.ground), m.match_name
+           FROM matches m
+           JOIN teams h ON m.home_team_id = h.team_id
+           JOIN teams a ON m.away_team_id = a.team_id
+           LEFT JOIN grounds g ON g.name = m.ground COLLATE NOCASE
+           WHERE m.season_id = ? AND m.round_number = ?
+           ORDER BY m.match_id""",
+        (season_id, round_number))
+    games = await cursor.fetchall()
+    if not games:
+        return None
+
+    def team(name, emoji_id):
+        return get_team_emoji_str(bot, emoji_id, trailing_space=False) or name
+
+    lines = []
+    for timeslot, home, home_emoji, away, away_emoji, ground, name in games:
+        try:
+            slot = fg.short_timeslot(timeslot)
+        except (AttributeError, ValueError):
+            slot = "TBC"
+        line = f"`{slot:<13}` {team(home, home_emoji)} v {team(away, away_emoji)}"
+        if ground:
+            line += f" · {ground}"
+        if name:
+            line += f" · **{name}**"
+        lines.append(line)
+
+    if round_number <= regular_rounds:
+        cursor = await db.execute(
+            """SELECT team_name, emoji_id FROM teams
+               WHERE team_name != 'Draft Pool'
+                 AND team_id NOT IN (SELECT home_team_id FROM matches WHERE season_id = ? AND round_number = ?)
+                 AND team_id NOT IN (SELECT away_team_id FROM matches WHERE season_id = ? AND round_number = ?)
+               ORDER BY team_name""",
+            (season_id, round_number, season_id, round_number))
+        byes = await cursor.fetchall()
+        if byes:
+            lines += ["", "**Bye:** " + " ".join(team(name, emoji_id) for name, emoji_id in byes)]
+
+    return discord.Embed(
+        title=f"Season {season_number} · {get_round_name(round_number, regular_rounds)}",
+        description="\n".join(lines)[:4096],
+        color=discord.Color.blurple())
+
+
+async def post_round_fixtures(bot, db, season_id, season_number, round_number, regular_rounds):
+    """Posts a round's fixture (build_round_fixtures_embed) to the
+    configured fixtures channel - called by advance_to_next_round for the
+    round it moves on to, and by /startseason for Round 1. A no-op if no
+    fixtures channel is set or the round has no fixture."""
+    cursor = await db.execute("SELECT setting_value FROM settings WHERE setting_key = 'fixtures_channel_id'")
+    row = await cursor.fetchone()
+    if not row or not row[0]:
+        return
+    channel = bot.get_channel(int(row[0]))
+    if not channel:
+        return
+    embed = await build_round_fixtures_embed(bot, db, season_id, season_number, round_number, regular_rounds)
+    if embed is not None:
+        await channel.send(embed=embed)
+
+
 async def post_ladder(bot, db, season_id, season_number, current_round, regular_rounds, ranked_ladder):
     """Posts the full ladder (from the just-computed ranked_ladder - see
     compute_and_store_ladder) to the configured ladder channel, if one is
@@ -1320,6 +1481,8 @@ async def _ensure_season_draft_and_picks(db, season_num, teams, default_rounds=4
     )
     if (await cursor.fetchone())[0] == 0:
         for team_id, team_name in teams:
+            if team_name == 'Draft Pool':
+                continue  # a holding team for undrafted players, not a club - it gets no picks
             for round_num in range(1, default_rounds + 1):
                 # A ladder pick's origin label is built when shown - see
                 # utils.pick_origin_label.
@@ -1360,7 +1523,8 @@ async def ensure_future_seasons_exist(db, current_season_number, num_future=2, d
     created_seasons = []
 
     # Get all teams for pick generation
-    cursor = await db.execute("SELECT team_id, team_name FROM teams ORDER BY team_name")
+    cursor = await db.execute(
+            "SELECT team_id, team_name FROM teams WHERE team_name != 'Draft Pool' ORDER BY team_name")
     teams = await cursor.fetchall()
 
     if not teams:
@@ -1377,8 +1541,8 @@ async def ensure_future_seasons_exist(db, current_season_number, num_future=2, d
         if not await cursor.fetchone():
             await db.execute(
                 """INSERT INTO seasons (season_number, current_round, regular_rounds, total_rounds, status)
-                   VALUES (?, 0, 24, 29, 'future')""",
-                (future_season_num,)
+                   VALUES (?, 0, ?, ?, 'future')""",
+                (future_season_num, DEFAULT_SEASON_ROUNDS, DEFAULT_SEASON_ROUNDS + len(FINALS_ROUNDS))
             )
             season_touched = True
 
@@ -1517,10 +1681,6 @@ class SeasonCommands(commands.Cog):
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         """Check if user has admin permissions for admin commands"""
-        # Check if command is a public command
-        if interaction.command.name in ['seasonstatus']:
-            return True
-
         if await is_admin_user(interaction):
             return True
 
@@ -1536,753 +1696,11 @@ class SeasonCommands(commands.Cog):
             )
         return False
 
-    @app_commands.command(name="migratedb", description="[ADMIN] Migrate database tables (run once after updates)")
-    async def migrate_db(self, interaction: discord.Interaction):
-        await interaction.response.defer(ephemeral=True)
-
-        async with aiosqlite.connect(DB_PATH) as db:
-            try:
-                # Migrate seasons table - preserve existing data
-                await db.execute('''
-                    CREATE TABLE IF NOT EXISTS seasons (
-                        season_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        season_number INTEGER NOT NULL UNIQUE,
-                        current_round INTEGER DEFAULT 0,
-                        regular_rounds INTEGER DEFAULT 24,
-                        total_rounds INTEGER DEFAULT 29,
-                        status TEXT DEFAULT 'offseason'
-                    )
-                ''')
-
-                # Create injuries table. recovery_rounds/return_round are
-                # nullable - see bot.py's init_db comment on this table for
-                # why (NULL = recovery time not yet determined for a
-                # natural in-match injury, revealed at advance_to_next_round).
-                await db.execute('''
-                    CREATE TABLE IF NOT EXISTS injuries (
-                        injury_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        player_id INTEGER NOT NULL,
-                        injury_type TEXT NOT NULL,
-                        injury_round INTEGER NOT NULL,
-                        recovery_rounds INTEGER,
-                        return_round INTEGER,
-                        status TEXT DEFAULT 'injured',
-                        FOREIGN KEY (player_id) REFERENCES players(player_id)
-                    )
-                ''')
-
-                # Migrate an existing DB's injuries table if recovery_rounds/
-                # return_round are still NOT NULL (predates the TBC-until-
-                # advance_to_next_round change) - SQLite can't ALTER COLUMN
-                # to relax a NOT NULL constraint, so rebuild the table, same
-                # create-new/copy/drop/rename pattern used elsewhere in this
-                # migration (see the free_agency_* re-key above).
-                cursor = await db.execute("PRAGMA table_info(injuries)")
-                injury_columns = await cursor.fetchall()
-                recovery_rounds_col = next((c for c in injury_columns if c[1] == 'recovery_rounds'), None)
-                if recovery_rounds_col is not None and recovery_rounds_col[3]:  # col[3] = notnull flag
-                    await db.execute("DROP TABLE IF EXISTS injuries_new")
-                    await db.execute('''
-                        CREATE TABLE injuries_new (
-                            injury_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                            player_id INTEGER NOT NULL,
-                            injury_type TEXT NOT NULL,
-                            injury_round INTEGER NOT NULL,
-                            recovery_rounds INTEGER,
-                            return_round INTEGER,
-                            status TEXT DEFAULT 'injured',
-                            FOREIGN KEY (player_id) REFERENCES players(player_id)
-                        )
-                    ''')
-                    await db.execute('''
-                        INSERT INTO injuries_new
-                            (injury_id, player_id, injury_type, injury_round, recovery_rounds, return_round, status)
-                        SELECT injury_id, player_id, injury_type, injury_round, recovery_rounds, return_round, status
-                        FROM injuries
-                    ''')
-                    await db.execute("DROP TABLE injuries")
-                    await db.execute("ALTER TABLE injuries_new RENAME TO injuries")
-
-                # Create suspensions table. games_missed/games_remaining are
-                # nullable - NULL means "suspension length not yet
-                # determined" (a natural in-match report's actual sanction
-                # isn't rolled until the round it happened in is fully over -
-                # see advance_to_next_round's _roll_pending_report_suspensions),
-                # same TBC reasoning as injuries.recovery_rounds/return_round.
-                await db.execute('''
-                    CREATE TABLE IF NOT EXISTS suspensions (
-                        suspension_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        player_id INTEGER NOT NULL,
-                        suspension_reason TEXT NOT NULL,
-                        suspension_round INTEGER NOT NULL,
-                        games_missed INTEGER,
-                        games_remaining INTEGER,
-                        status TEXT DEFAULT 'suspended',
-                        FOREIGN KEY (player_id) REFERENCES players(player_id)
-                    )
-                ''')
-
-                # Add games_remaining column to suspensions if migrating from
-                # an older DB - the real "still serving" counter (only ticks
-                # down on rounds the player's team actually plays). Backfill
-                # from the existing games_missed so already-active
-                # suspensions aren't silently cleared.
-                cursor = await db.execute("PRAGMA table_info(suspensions)")
-                columns = await cursor.fetchall()
-                column_names = [col[1] for col in columns]
-
-                if 'games_remaining' not in column_names:
-                    await db.execute("ALTER TABLE suspensions ADD COLUMN games_remaining INTEGER")
-                    await db.execute(
-                        """UPDATE suspensions SET games_remaining = MAX(games_missed, 0)
-                           WHERE games_remaining IS NULL"""
-                    )
-
-                # Drop the now-unused return_round column from an older DB -
-                # it was a round-number "expected back" estimate that assumed
-                # no byes in between, which games_remaining made both
-                # inaccurate and redundant.
-                if 'return_round' in column_names:
-                    await db.execute("ALTER TABLE suspensions DROP COLUMN return_round")
-
-                # Migrate an existing DB's suspensions table if games_missed/
-                # games_remaining are still NOT NULL (predates report-driven
-                # TBC suspensions) - SQLite can't ALTER COLUMN to relax a
-                # NOT NULL constraint, so rebuild the table, same
-                # create-new/copy/drop/rename pattern used for injuries above.
-                cursor = await db.execute("PRAGMA table_info(suspensions)")
-                suspension_columns = await cursor.fetchall()
-                games_missed_col = next((c for c in suspension_columns if c[1] == 'games_missed'), None)
-                if games_missed_col is not None and games_missed_col[3]:  # col[3] = notnull flag
-                    await db.execute("DROP TABLE IF EXISTS suspensions_new")
-                    await db.execute('''
-                        CREATE TABLE suspensions_new (
-                            suspension_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                            player_id INTEGER NOT NULL,
-                            suspension_reason TEXT NOT NULL,
-                            suspension_round INTEGER NOT NULL,
-                            games_missed INTEGER,
-                            games_remaining INTEGER,
-                            status TEXT DEFAULT 'suspended',
-                            FOREIGN KEY (player_id) REFERENCES players(player_id)
-                        )
-                    ''')
-                    await db.execute('''
-                        INSERT INTO suspensions_new
-                            (suspension_id, player_id, suspension_reason, suspension_round, games_missed, games_remaining, status)
-                        SELECT suspension_id, player_id, suspension_reason, suspension_round, games_missed, games_remaining, status
-                        FROM suspensions
-                    ''')
-                    await db.execute("DROP TABLE suspensions")
-                    await db.execute("ALTER TABLE suspensions_new RENAME TO suspensions")
-
-                # Create settings table for global bot settings
-                await db.execute('''
-                    CREATE TABLE IF NOT EXISTS settings (
-                        setting_key TEXT PRIMARY KEY,
-                        setting_value TEXT
-                    )
-                ''')
-
-                # Create Starting Lineups table (for saved lineup presets)
-                await db.execute('''
-                    CREATE TABLE IF NOT EXISTS starting_lineups (
-                        team_id INTEGER PRIMARY KEY,
-                        lineup_data TEXT NOT NULL,
-                        last_updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                        FOREIGN KEY (team_id) REFERENCES teams(team_id)
-                    )
-                ''')
-
-                # Create Ladder Positions table (for draft order)
-                await db.execute('''
-                    CREATE TABLE IF NOT EXISTS ladder_positions (
-                        ladder_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        season_id INTEGER NOT NULL,
-                        team_id INTEGER NOT NULL,
-                        position INTEGER NOT NULL,
-                        FOREIGN KEY (season_id) REFERENCES seasons(season_id),
-                        FOREIGN KEY (team_id) REFERENCES teams(team_id),
-                        UNIQUE(season_id, team_id),
-                        UNIQUE(season_id, position)
-                    )
-                ''')
-
-                # Create Finals Bracket table (tracks each finals week's slots)
-                await db.execute('''
-                    CREATE TABLE IF NOT EXISTS finals_bracket (
-                        bracket_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        season_id INTEGER NOT NULL,
-                        round_number INTEGER NOT NULL,
-                        slot_code TEXT NOT NULL,
-                        home_team_id INTEGER,
-                        away_team_id INTEGER,
-                        match_id INTEGER,
-                        FOREIGN KEY (season_id) REFERENCES seasons(season_id),
-                        FOREIGN KEY (match_id) REFERENCES matches(match_id),
-                        UNIQUE(season_id, slot_code)
-                    )
-                ''')
-
-                # Create trades table (preserve existing data)
-                await db.execute('''
-                    CREATE TABLE IF NOT EXISTS trades (
-                        trade_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        initiating_team_id INTEGER NOT NULL,
-                        receiving_team_id INTEGER NOT NULL,
-                        initiating_players TEXT,
-                        receiving_players TEXT,
-                        initiating_picks TEXT,
-                        receiving_picks TEXT,
-                        status TEXT DEFAULT 'pending',
-                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                        responded_at TIMESTAMP,
-                        approved_at TIMESTAMP,
-                        created_by_user_id TEXT,
-                        responded_by_user_id TEXT,
-                        approved_by_user_id TEXT,
-                        original_trade_id INTEGER,
-                        FOREIGN KEY (initiating_team_id) REFERENCES teams(team_id),
-                        FOREIGN KEY (receiving_team_id) REFERENCES teams(team_id),
-                        FOREIGN KEY (original_trade_id) REFERENCES trades(trade_id)
-                    )
-                ''')
-
-                # Create drafts table
-                await db.execute('''
-                    CREATE TABLE IF NOT EXISTS drafts (
-                        draft_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        draft_name TEXT UNIQUE NOT NULL,
-                        season_number INTEGER NOT NULL,
-                        status TEXT DEFAULT 'future',
-                        rounds INTEGER DEFAULT 4,
-                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                        ladder_set_at TIMESTAMP NULL,
-                        FOREIGN KEY (season_number) REFERENCES seasons(season_number)
-                    )
-                ''')
-
-                # Create draft_picks table (preserve existing data)
-                await db.execute('''
-                    CREATE TABLE IF NOT EXISTS draft_picks (
-                        pick_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        draft_id INTEGER NOT NULL,
-                        draft_name TEXT NOT NULL,
-                        season_number INTEGER NOT NULL,
-                        round_number INTEGER,
-                        pick_number INTEGER,
-                        pick_origin TEXT,
-                        original_team_id INTEGER,
-                        current_team_id INTEGER,
-                        player_selected_id INTEGER,
-                        FOREIGN KEY (draft_id) REFERENCES drafts(draft_id),
-                        FOREIGN KEY (season_number) REFERENCES seasons(season_number),
-                        FOREIGN KEY (original_team_id) REFERENCES teams(team_id),
-                        FOREIGN KEY (current_team_id) REFERENCES teams(team_id),
-                        FOREIGN KEY (player_selected_id) REFERENCES players(player_id)
-                    )
-                ''')
-
-                # Remove lineup_channel_id from teams if it exists (moved to settings)
-                cursor = await db.execute("PRAGMA table_info(teams)")
-                columns = await cursor.fetchall()
-                column_names = [col[1] for col in columns]
-
-                if 'lineup_channel_id' in column_names:
-                    # Can't drop column in SQLite, so just notify user it's deprecated
-                    pass
-
-                # Add contract_expiry column to players if it doesn't exist
-                cursor = await db.execute("PRAGMA table_info(players)")
-                columns = await cursor.fetchall()
-                column_names = [col[1] for col in columns]
-
-                if 'contract_expiry' not in column_names:
-                    await db.execute('ALTER TABLE players ADD COLUMN contract_expiry INTEGER')
-
-                    # Set default contracts for existing players (current_season + 2)
-                    cursor = await db.execute(
-                        "SELECT season_number FROM seasons ORDER BY season_number DESC LIMIT 1"
-                    )
-                    season_result = await cursor.fetchone()
-                    if season_result:
-                        current_season = season_result[0]
-                        await db.execute(
-                            "UPDATE players SET contract_expiry = ? WHERE contract_expiry IS NULL",
-                            (current_season + 2,)
-                        )
-
-                # Add birth_year column to players if it doesn't exist
-                cursor = await db.execute("PRAGMA table_info(players)")
-                columns = await cursor.fetchall()
-                column_names = [col[1] for col in columns]
-
-                if 'birth_year' not in column_names:
-                    await db.execute('ALTER TABLE players ADD COLUMN birth_year INTEGER')
-
-                    # Calculate birth_year from existing age column if it exists
-                    if 'age' in column_names:
-                        # Get current season
-                        cursor = await db.execute(
-                            "SELECT season_number FROM seasons ORDER BY season_number DESC LIMIT 1"
-                        )
-                        season_result = await cursor.fetchone()
-                        if season_result:
-                            current_season = season_result[0]
-
-                            # Get season_1_year setting (default to current_season if not set)
-                            cursor = await db.execute(
-                                "SELECT setting_value FROM settings WHERE setting_key = 'season_1_year'"
-                            )
-                            setting_result = await cursor.fetchone()
-                            if setting_result:
-                                season_1_year = int(setting_result[0])
-                                current_year = season_1_year + (current_season - 1)
-                            else:
-                                # Default: assume current season year equals season number for migration
-                                current_year = current_season
-
-                            # Calculate birth_year = current_year - age for all players
-                            await db.execute(
-                                "UPDATE players SET birth_year = ? - age WHERE age IS NOT NULL",
-                                (current_year,)
-                            )
-
-                # Add father_son_club_id column to players if it doesn't exist
-                cursor = await db.execute("PRAGMA table_info(players)")
-                columns = await cursor.fetchall()
-                column_names = [col[1] for col in columns]
-
-                if 'father_son_club_id' not in column_names:
-                    await db.execute('ALTER TABLE players ADD COLUMN father_son_club_id INTEGER REFERENCES teams(team_id)')
-
-                # Add season_1_year setting if it doesn't exist
-                cursor = await db.execute(
-                    "SELECT setting_value FROM settings WHERE setting_key = 'season_1_year'"
-                )
-                if not await cursor.fetchone():
-                    # Get current season number
-                    cursor = await db.execute(
-                        "SELECT season_number FROM seasons ORDER BY season_number DESC LIMIT 1"
-                    )
-                    season_result = await cursor.fetchone()
-                    if season_result:
-                        current_season = season_result[0]
-                        # Default to 2016 for Season 1 (adjust as needed)
-                        await db.execute(
-                            "INSERT INTO settings (setting_key, setting_value) VALUES ('season_1_year', '2016')"
-                        )
-
-                # Add rookie_contract_years to drafts table if it doesn't exist
-                cursor = await db.execute("PRAGMA table_info(drafts)")
-                columns = await cursor.fetchall()
-                column_names = [col[1] for col in columns]
-
-                if 'rookie_contract_years' not in column_names:
-                    await db.execute('ALTER TABLE drafts ADD COLUMN rookie_contract_years INTEGER DEFAULT 3')
-
-                # Create Contract Config table
-                await db.execute('''
-                    CREATE TABLE IF NOT EXISTS contract_config (
-                        config_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        min_age INTEGER NOT NULL,
-                        max_age INTEGER,
-                        contract_years INTEGER NOT NULL,
-                        UNIQUE(min_age, max_age)
-                    )
-                ''')
-
-                # Insert default contract config
-                await db.execute('''
-                    INSERT OR IGNORE INTO contract_config (min_age, max_age, contract_years) VALUES
-                    (0, 20, 3),
-                    (21, 23, 5),
-                    (24, 26, 4),
-                    (27, 30, 3),
-                    (31, 99, 2)
-                ''')
-
-                # Create Compensation Chart table
-                await db.execute('''
-                    CREATE TABLE IF NOT EXISTS compensation_chart (
-                        chart_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        min_age INTEGER NOT NULL,
-                        max_age INTEGER,
-                        min_ovr INTEGER NOT NULL,
-                        max_ovr INTEGER,
-                        compensation_band INTEGER NOT NULL,
-                        UNIQUE(min_age, max_age, min_ovr, max_ovr)
-                    )
-                ''')
-
-                # Create Free Agency Bids table
-                # (The free agency period itself lives in the settings table:
-                #  fa_period_status / fa_period_season / fa_period_auction_points)
-                await db.execute('''
-                    CREATE TABLE IF NOT EXISTS free_agency_bids (
-                        bid_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        season_number INTEGER NOT NULL,
-                        team_id INTEGER NOT NULL,
-                        player_id INTEGER NOT NULL,
-                        bid_amount INTEGER NOT NULL,
-                        status TEXT DEFAULT 'active',
-                        placed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                        FOREIGN KEY (season_number) REFERENCES seasons(season_number),
-                        FOREIGN KEY (team_id) REFERENCES teams(team_id),
-                        FOREIGN KEY (player_id) REFERENCES players(player_id),
-                        UNIQUE(season_number, team_id, player_id)
-                    )
-                ''')
-
-                # Create Free Agency Results table
-                await db.execute('''
-                    CREATE TABLE IF NOT EXISTS free_agency_results (
-                        result_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        season_number INTEGER NOT NULL,
-                        player_id INTEGER NOT NULL,
-                        original_team_id INTEGER NOT NULL,
-                        winning_team_id INTEGER,
-                        winning_bid INTEGER,
-                        matched BOOLEAN DEFAULT 0,
-                        confirmed_at TIMESTAMP,
-                        compensation_band INTEGER,
-                        compensation_pick_id INTEGER,
-                        FOREIGN KEY (season_number) REFERENCES seasons(season_number),
-                        FOREIGN KEY (player_id) REFERENCES players(player_id),
-                        FOREIGN KEY (original_team_id) REFERENCES teams(team_id),
-                        FOREIGN KEY (winning_team_id) REFERENCES teams(team_id),
-                        FOREIGN KEY (compensation_pick_id) REFERENCES draft_picks(pick_id),
-                        UNIQUE(season_number, player_id)
-                    )
-                ''')
-
-                # Create Free Re-Signs table
-                await db.execute('''
-                    CREATE TABLE IF NOT EXISTS free_agency_resigns (
-                        resign_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        season_number INTEGER NOT NULL,
-                        team_id INTEGER NOT NULL,
-                        player_id INTEGER NOT NULL,
-                        confirmed BOOLEAN DEFAULT 0,
-                        confirmed_at TIMESTAMP,
-                        FOREIGN KEY (season_number) REFERENCES seasons(season_number),
-                        FOREIGN KEY (team_id) REFERENCES teams(team_id),
-                        FOREIGN KEY (player_id) REFERENCES players(player_id),
-                        UNIQUE(season_number, team_id, player_id)
-                    )
-                ''')
-
-                # Add confirmed_at column to free_agency_results if it doesn't exist
-                # (must run BEFORE the period_id -> season_number migration below,
-                #  which copies confirmed_at across)
-                cursor = await db.execute("PRAGMA table_info(free_agency_results)")
-                columns = await cursor.fetchall()
-                column_names = [col[1] for col in columns]
-
-                if 'confirmed_at' not in column_names:
-                    await db.execute("ALTER TABLE free_agency_results ADD COLUMN confirmed_at TIMESTAMP")
-
-                # --- One-time migration: free_agency_periods -> settings + season_number ---
-                # Older databases keyed the free agency child tables off
-                # free_agency_periods.period_id. The period itself now lives in the
-                # settings table and the child tables are keyed by season_number.
-                # This block is idempotent: it only does work while the old table
-                # (or an old period_id column) is still present.
-                cursor = await db.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table' AND name='free_agency_periods'"
-                )
-                old_periods_table_exists = await cursor.fetchone() is not None
-
-                if old_periods_table_exists:
-                    # 1. Copy the most recent period's state into settings
-                    cursor = await db.execute(
-                        """SELECT status, season_number, auction_points
-                           FROM free_agency_periods
-                           ORDER BY season_number DESC
-                           LIMIT 1"""
-                    )
-                    latest_period = await cursor.fetchone()
-
-                    if latest_period:
-                        old_status, old_season, old_auction_points = latest_period
-                        await db.execute(
-                            "INSERT OR REPLACE INTO settings (setting_key, setting_value) VALUES (?, ?)",
-                            ("fa_period_status", str(old_status) if old_status is not None else "")
-                        )
-                        await db.execute(
-                            "INSERT OR REPLACE INTO settings (setting_key, setting_value) VALUES (?, ?)",
-                            ("fa_period_season", str(old_season) if old_season is not None else "")
-                        )
-                        await db.execute(
-                            "INSERT OR REPLACE INTO settings (setting_key, setting_value) VALUES (?, ?)",
-                            ("fa_period_auction_points", str(old_auction_points) if old_auction_points is not None else "300")
-                        )
-
-                    # 2. Re-key each child table from period_id to season_number.
-                    #    SQLite before 3.35 can't DROP COLUMN, so use the standard
-                    #    create-new / copy / drop / rename pattern.
-                    child_tables = {
-                        'free_agency_bids': (
-                            '''CREATE TABLE free_agency_bids_new (
-                                bid_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                                season_number INTEGER NOT NULL,
-                                team_id INTEGER NOT NULL,
-                                player_id INTEGER NOT NULL,
-                                bid_amount INTEGER NOT NULL,
-                                status TEXT DEFAULT 'active',
-                                placed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                                FOREIGN KEY (season_number) REFERENCES seasons(season_number),
-                                FOREIGN KEY (team_id) REFERENCES teams(team_id),
-                                FOREIGN KEY (player_id) REFERENCES players(player_id),
-                                UNIQUE(season_number, team_id, player_id)
-                            )''',
-                            '''INSERT INTO free_agency_bids_new
-                                   (bid_id, season_number, team_id, player_id, bid_amount, status, placed_at, updated_at)
-                               SELECT b.bid_id, fap.season_number, b.team_id, b.player_id,
-                                      b.bid_amount, b.status, b.placed_at, b.updated_at
-                               FROM free_agency_bids b
-                               JOIN free_agency_periods fap ON b.period_id = fap.period_id'''
-                        ),
-                        'free_agency_results': (
-                            '''CREATE TABLE free_agency_results_new (
-                                result_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                                season_number INTEGER NOT NULL,
-                                player_id INTEGER NOT NULL,
-                                original_team_id INTEGER NOT NULL,
-                                winning_team_id INTEGER,
-                                winning_bid INTEGER,
-                                matched BOOLEAN DEFAULT 0,
-                                confirmed_at TIMESTAMP,
-                                compensation_band INTEGER,
-                                compensation_pick_id INTEGER,
-                                FOREIGN KEY (season_number) REFERENCES seasons(season_number),
-                                FOREIGN KEY (player_id) REFERENCES players(player_id),
-                                FOREIGN KEY (original_team_id) REFERENCES teams(team_id),
-                                FOREIGN KEY (winning_team_id) REFERENCES teams(team_id),
-                                FOREIGN KEY (compensation_pick_id) REFERENCES draft_picks(pick_id),
-                                UNIQUE(season_number, player_id)
-                            )''',
-                            '''INSERT INTO free_agency_results_new
-                                   (result_id, season_number, player_id, original_team_id, winning_team_id,
-                                    winning_bid, matched, confirmed_at, compensation_band, compensation_pick_id)
-                               SELECT r.result_id, fap.season_number, r.player_id, r.original_team_id,
-                                      r.winning_team_id, r.winning_bid, r.matched, r.confirmed_at,
-                                      r.compensation_band, r.compensation_pick_id
-                               FROM free_agency_results r
-                               JOIN free_agency_periods fap ON r.period_id = fap.period_id'''
-                        ),
-                        'free_agency_resigns': (
-                            '''CREATE TABLE free_agency_resigns_new (
-                                resign_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                                season_number INTEGER NOT NULL,
-                                team_id INTEGER NOT NULL,
-                                player_id INTEGER NOT NULL,
-                                confirmed BOOLEAN DEFAULT 0,
-                                confirmed_at TIMESTAMP,
-                                FOREIGN KEY (season_number) REFERENCES seasons(season_number),
-                                FOREIGN KEY (team_id) REFERENCES teams(team_id),
-                                FOREIGN KEY (player_id) REFERENCES players(player_id),
-                                UNIQUE(season_number, team_id, player_id)
-                            )''',
-                            '''INSERT INTO free_agency_resigns_new
-                                   (resign_id, season_number, team_id, player_id, confirmed, confirmed_at)
-                               SELECT fr.resign_id, fap.season_number, fr.team_id, fr.player_id,
-                                      fr.confirmed, fr.confirmed_at
-                               FROM free_agency_resigns fr
-                               JOIN free_agency_periods fap ON fr.period_id = fap.period_id'''
-                        ),
-                    }
-
-                    for table_name, (create_sql, copy_sql) in child_tables.items():
-                        cursor = await db.execute(f"PRAGMA table_info({table_name})")
-                        cols = [col[1] for col in await cursor.fetchall()]
-                        if 'period_id' not in cols:
-                            # Already migrated (or freshly created with the new schema)
-                            continue
-
-                        await db.execute(f"DROP TABLE IF EXISTS {table_name}_new")
-                        await db.execute(create_sql)
-                        await db.execute(copy_sql)
-                        await db.execute(f"DROP TABLE {table_name}")
-                        await db.execute(f"ALTER TABLE {table_name}_new RENAME TO {table_name}")
-
-                    # 3. Finally drop the now-unused periods table
-                    await db.execute("DROP TABLE free_agency_periods")
-
-                # Add live draft columns to drafts table if they don't exist
-                cursor = await db.execute("PRAGMA table_info(drafts)")
-                columns = await cursor.fetchall()
-                column_names = [col[1] for col in columns]
-
-                if 'started_at' not in column_names:
-                    await db.execute("ALTER TABLE drafts ADD COLUMN started_at TIMESTAMP")
-                if 'completed_at' not in column_names:
-                    await db.execute("ALTER TABLE drafts ADD COLUMN completed_at TIMESTAMP")
-                if 'current_pick_number' not in column_names:
-                    await db.execute("ALTER TABLE drafts ADD COLUMN current_pick_number INTEGER DEFAULT 0")
-
-                # Add live draft columns to draft_picks table if they don't exist
-                cursor = await db.execute("PRAGMA table_info(draft_picks)")
-                columns = await cursor.fetchall()
-                column_names = [col[1] for col in columns]
-
-                if 'passed' not in column_names:
-                    await db.execute("ALTER TABLE draft_picks ADD COLUMN passed INTEGER DEFAULT 0")
-                if 'picked_at' not in column_names:
-                    await db.execute("ALTER TABLE draft_picks ADD COLUMN picked_at TIMESTAMP")
-
-                # Add lineups_locked column to seasons table if it doesn't exist
-                cursor = await db.execute("PRAGMA table_info(seasons)")
-                columns = await cursor.fetchall()
-                column_names = [col[1] for col in columns]
-
-                if 'lineups_locked' not in column_names:
-                    await db.execute("ALTER TABLE seasons ADD COLUMN lineups_locked INTEGER DEFAULT 0")
-
-                # Add lineup_confirmed column to teams table if it doesn't exist
-                cursor = await db.execute("PRAGMA table_info(teams)")
-                columns = await cursor.fetchall()
-                column_names = [col[1] for col in columns]
-
-                if 'lineup_confirmed' not in column_names:
-                    await db.execute("ALTER TABLE teams ADD COLUMN lineup_confirmed INTEGER DEFAULT 0")
-
-                # Add color/color_secondary columns to teams table if they don't exist
-                if 'color' not in column_names:
-                    await db.execute("ALTER TABLE teams ADD COLUMN color TEXT")
-
-                if 'color_secondary' not in column_names:
-                    await db.execute("ALTER TABLE teams ADD COLUMN color_secondary TEXT")
-
-                # Create Player Match Stats table (one row per player per
-                # simulated match - replaces the old submitted_lineups
-                # snapshot table as the historical "who played round N" record)
-                await db.execute('''
-                    CREATE TABLE IF NOT EXISTS player_match_stats (
-                        stat_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        match_id INTEGER NOT NULL,
-                        player_id INTEGER NOT NULL,
-                        team_id INTEGER NOT NULL,
-                        disposals INTEGER DEFAULT 0,
-                        goals INTEGER DEFAULT 0,
-                        behinds INTEGER DEFAULT 0,
-                        marks INTEGER DEFAULT 0,
-                        tackles INTEGER DEFAULT 0,
-                        spoils INTEGER DEFAULT 0,
-                        hitouts INTEGER DEFAULT 0,
-                        brownlow_votes INTEGER DEFAULT 0,
-                        best_fairest_votes INTEGER DEFAULT 0,
-                        FOREIGN KEY (match_id) REFERENCES matches(match_id),
-                        FOREIGN KEY (player_id) REFERENCES players(player_id),
-                        FOREIGN KEY (team_id) REFERENCES teams(team_id),
-                        UNIQUE(match_id, player_id)
-                    )
-                ''')
-
-                # Add brownlow_votes column if migrating from an older DB -
-                # 3-2-1 votes to the best 3 players in the match (see
-                # match_sim.py's MatchResult.brownlow_votes), 0 for
-                # everyone else. Existing rows backfill to 0 (the column
-                # default), not re-derivable after the fact since the
-                # original per-match stat lines aren't kept around.
-                cursor = await db.execute("PRAGMA table_info(player_match_stats)")
-                pms_columns = [col[1] for col in await cursor.fetchall()]
-                if 'brownlow_votes' not in pms_columns:
-                    await db.execute("ALTER TABLE player_match_stats ADD COLUMN brownlow_votes INTEGER DEFAULT 0")
-
-                # Add best_fairest_votes column if migrating from an older
-                # DB - 5-4-3-2-1 club best & fairest votes among a team's
-                # own 23 players (see match_sim.py's
-                # TeamMatchResult.best_and_fairest_votes), 0 for everyone
-                # else. Same backfill-to-0 reasoning as brownlow_votes above.
-                if 'best_fairest_votes' not in pms_columns:
-                    await db.execute("ALTER TABLE player_match_stats ADD COLUMN best_fairest_votes INTEGER DEFAULT 0")
-
-                # Scratch teams - named, reusable lineups for /scratchmatch's
-                # custom_teams option. See bot.py's init_db comment on these
-                # tables for why they're deliberately separate from
-                # teams/lineups/matches/player_match_stats.
-                await db.execute('''
-                    CREATE TABLE IF NOT EXISTS scratch_teams (
-                        scratch_team_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        team_name TEXT NOT NULL UNIQUE,
-                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                    )
-                ''')
-
-                await db.execute('''
-                    CREATE TABLE IF NOT EXISTS scratch_team_players (
-                        scratch_team_id INTEGER NOT NULL,
-                        player_id INTEGER NOT NULL,
-                        slot_number INTEGER NOT NULL,
-                        position_name TEXT NOT NULL,
-                        UNIQUE(scratch_team_id, slot_number),
-                        UNIQUE(scratch_team_id, position_name),
-                        UNIQUE(scratch_team_id, player_id),
-                        FOREIGN KEY (scratch_team_id) REFERENCES scratch_teams(scratch_team_id),
-                        FOREIGN KEY (player_id) REFERENCES players(player_id)
-                    )
-                ''')
-
-                # Add emoji_id column to scratch_teams table if it doesn't
-                # exist - same shape as teams.emoji_id, set via Manage
-                # Scratch Teams' "Set Emoji" button.
-                cursor = await db.execute("PRAGMA table_info(scratch_teams)")
-                scratch_columns = [col[1] for col in await cursor.fetchall()]
-                if 'emoji_id' not in scratch_columns:
-                    await db.execute("ALTER TABLE scratch_teams ADD COLUMN emoji_id TEXT")
-
-                # Fixture tables/columns for /generatefixture - see utils.ensure_fixture_schema.
-                from utils import ensure_fixture_schema, ensure_draft_pick_schema
-                await ensure_fixture_schema(db)
-                # draft_picks.pick_type - see utils.ensure_draft_pick_schema.
-                await ensure_draft_pick_schema(db)
-                # seasons.offseason_weeks - see utils.ensure_season_schema.
-                from utils import ensure_season_schema
-                await ensure_season_schema(db)
-
-                await db.commit()
-
-                await interaction.followup.send(
-                    "✅ Database migrated successfully!\n"
-                    "• Seasons table created (existing data preserved)\n"
-                    "• Injuries table created\n"
-                    "• Trades table recreated with new schema\n"
-                    "• Draft Picks table recreated with new schema (draft_name)\n"
-                    "• Suspensions table created\n"
-                    "• Starting Lineups table created\n"
-                    "• Ladder Positions table created\n"
-                    "• Finals Bracket table created\n"
-                    "• Settings table created\n"
-                    "• **Players table**: Added contract_expiry column\n"
-                    "• **Drafts table**: Added rookie_contract_years column\n"
-                    "• **Free Agency tables**: Created all FA/contract tables\n"
-                    "• **Free Agency period**: Moved from the free_agency_periods table into settings\n"
-                    "• **Seasons table**: Added lineups_locked column\n"
-                    "• **Teams table**: Added lineup_confirmed column\n"
-                    "• **Teams table**: Added color and color_secondary columns\n"
-                    "• Player Match Stats table created\n"
-                    "• Scratch Teams tables created\n"
-                    "• **Scratch Teams table**: Added emoji_id column\n"
-                    "• **Matches table**: Added timeslot column\n"
-                    "• Fixture Derbies and Fixture Marquees tables created\n\n"
-                    "You can now use all season, injury, suspension, lineup, and free agency commands.\n"
-                    "Use `/config lineups_channel:<#channel>` to configure where lineups are posted.",
-                    ephemeral=True
-                )
-            except Exception as e:
-                await interaction.followup.send(
-                    f"❌ Migration failed: {str(e)}",
-                    ephemeral=True
-                )
-
     @app_commands.command(name="startseason", description="[ADMIN] End the current off-season and begin the next season")
-    @app_commands.describe(
-        next_season_rounds="Number of regular-season rounds for the season being started (default: 24)"
-    )
-    async def start_season(self, interaction: discord.Interaction, next_season_rounds: int = None):
+    async def start_season(self, interaction: discord.Interaction):
+        """The season's length is whatever its row already holds - set in
+        the fixture generator's Season Length form (fixture_commands), so the
+        fixture and the season always agree."""
         await interaction.response.defer(ephemeral=True)
 
         try:
@@ -2305,12 +1723,12 @@ class SeasonCommands(commands.Cog):
                     if (await cursor.fetchone())[0] > 0:
                         await interaction.followup.send(
                             "❌ No offseason found to advance from, but seasons already exist - "
-                            "check `/seasonstatus` for the current state.",
+                            "check `/adminmenu` for the current state.",
                             ephemeral=True
                         )
                         return
 
-                    bootstrap_rounds = next_season_rounds if next_season_rounds is not None else 24
+                    bootstrap_rounds = DEFAULT_SEASON_ROUNDS
                     total_rounds = bootstrap_rounds + len(FINALS_ROUNDS)
                     round_name = get_round_name(1, bootstrap_rounds)
                     cursor = await db.execute(
@@ -2428,24 +1846,18 @@ class SeasonCommands(commands.Cog):
                 )
 
                 # Get or create the NEXT season (season_number + 1). Its
-                # regular_rounds is always taken from THIS command's own
-                # next_season_rounds param (default 24) - overriding
-                # whatever the row already had, whether it's a brand-new
-                # row created right here or a pre-existing 'future' row
-                # seeded earlier by ensure_future_seasons_exist's own
-                # hardcoded default. This is deliberately the ONE place
-                # a season's length is set - moved here from the old
-                # /endseason (removed) since it makes more sense to choose
-                # a season's length when it's actually starting.
+                # length is the one already saved on its row (set in the
+                # fixture generator's Season Length form), or the default
+                # for a row that doesn't exist yet.
                 next_season_num = season_number + 1
-                next_regular_rounds = next_season_rounds if next_season_rounds is not None else 24
-                next_total_rounds = next_regular_rounds + len(FINALS_ROUNDS)
-
                 cursor = await db.execute(
-                    "SELECT season_id, status FROM seasons WHERE season_number = ?",
+                    "SELECT season_id, status, regular_rounds FROM seasons WHERE season_number = ?",
                     (next_season_num,)
                 )
                 next_season_result = await cursor.fetchone()
+                next_regular_rounds = (next_season_result[2] if next_season_result and next_season_result[2]
+                                       else DEFAULT_SEASON_ROUNDS)
+                next_total_rounds = next_regular_rounds + len(FINALS_ROUNDS)
 
                 if not next_season_result:
                     # Next season doesn't exist, create it
@@ -2456,7 +1868,7 @@ class SeasonCommands(commands.Cog):
                     )
                     next_season_id = cursor.lastrowid
                 else:
-                    next_season_id, next_status = next_season_result
+                    next_season_id, next_status, _ = next_season_result
                     if next_status != 'future':
                         await interaction.followup.send(
                             f"❌ Season {next_season_num} has unexpected status '{next_status}' (expected 'future')",
@@ -2474,6 +1886,10 @@ class SeasonCommands(commands.Cog):
                     (next_regular_rounds, next_total_rounds, next_season_id)
                 )
                 await db.commit()
+
+                # Round 1's fixture, to the fixtures channel (every later
+                # round is posted by advance_to_next_round).
+                await post_round_fixtures(self.bot, db, next_season_id, next_season_num, 1, next_regular_rounds)
 
                 # Ensure next 2 future seasons exist for draft pick trading
                 created_seasons = await ensure_future_seasons_exist(db, next_season_num, num_future=2)
@@ -2764,13 +2180,13 @@ class SeasonCommands(commands.Cog):
         season = await cursor.fetchone()
 
         if not season:
-            return "❌ No active season! Start a season first with `/startseason`."
+            return "❌ No active season! Start a season first from `/adminmenu`."
 
         season_id, season_number, current_round, regular_rounds, total_rounds = season
 
         # Check if season is complete
         if current_round >= total_rounds:
-            return f"❌ Season {season_number} is complete! Use `/endseason` to finish it."
+            return f"❌ Season {season_number} is complete! End it from `/adminmenu`."
 
         # Refuse to advance while this round still has unsimulated
         # fixture matches - a fixture that was never entered at all
@@ -2784,7 +2200,7 @@ class SeasonCommands(commands.Cog):
         if unsimulated_count > 0:
             return (
                 f"❌ {unsimulated_count} match(es) in the current round haven't been simulated yet - "
-                f"use `/matchsimulation` first."
+                f"use Match Simulation in `/adminmenu` first."
             )
 
         # Reveal the real recovery length for any injury that happened
@@ -2892,6 +2308,17 @@ class SeasonCommands(commands.Cog):
         # post_round_summaries handles an empty ranked_ladder by simply
         # omitting its ladder-position line rather than showing anything
         # stale/misleading.
+        # Auto-generate the next finals round's fixture, if next_round_num
+        # lands on one of the 5 finals weeks (Wildcard/QF-EF/Semis/
+        # Prelims/GF) - a no-op for a regular round. Fixtures for every
+        # OTHER round are entered into the matches table directly; this is
+        # the one exception, since finals matchups depend on bracket results
+        # the admin has no way to know in advance. Done BEFORE the round
+        # summaries below (it only needs this round's results), so their
+        # "Next up" line can already name a finals opponent.
+        await _generate_finals_round(db, season_id, next_round_num, regular_rounds)
+        await db.commit()
+
         cursor = await db.execute(
             "SELECT COUNT(*) FROM matches WHERE season_id = ? AND round_number = ?",
             (season_id, current_round)
@@ -2935,14 +2362,11 @@ class SeasonCommands(commands.Cog):
         )
         await db.execute("UPDATE teams SET lineup_confirmed = 0 WHERE team_name != 'Draft Pool'")
 
-        # Auto-generate the next finals round's fixture, if next_round_num
-        # lands on one of the 5 finals weeks (Wildcard/QF-EF/Semis/
-        # Prelims/GF) - a no-op for a regular round. Fixtures for every
-        # OTHER round are entered into the matches table directly; this is
-        # the one exception, since finals matchups depend on bracket results
-        # the admin has no way to know in advance.
-        await _generate_finals_round(db, season_id, next_round_num, regular_rounds)
-        await db.commit()
+
+        # The round now starting, to the fixtures channel (after the finals
+        # draw just above, so a finals week has its matches by now).
+        if next_round_num <= total_rounds:
+            await post_round_fixtures(self.bot, db, season_id, season_number, next_round_num, regular_rounds)
 
         # Post injury list to configured channel - BEFORE recovered
         # injuries and served suspensions are cleared below, so (like the
@@ -3002,53 +2426,6 @@ class SeasonCommands(commands.Cog):
 
         return response
 
-    @app_commands.command(name="editseasonlength", description="[ADMIN] Edit a season's number of regular-season rounds")
-    @app_commands.describe(
-        season_number="Season number to edit",
-        regular_rounds="New number of regular season rounds"
-    )
-    async def edit_season(
-        self,
-        interaction: discord.Interaction,
-        season_number: int,
-        regular_rounds: int
-    ):
-        try:
-            async with aiosqlite.connect(DB_PATH) as db:
-                # Find the season
-                cursor = await db.execute(
-                    "SELECT season_id, status FROM seasons WHERE season_number = ?",
-                    (season_number,)
-                )
-                season = await cursor.fetchone()
-
-                if not season:
-                    await interaction.response.send_message(
-                        f"❌ Season {season_number} not found!",
-                        ephemeral=True
-                    )
-                    return
-
-                season_id, status = season
-
-                # Calculate new total rounds
-                total_rounds = regular_rounds + len(FINALS_ROUNDS)
-
-                # Update the season
-                await db.execute(
-                    """UPDATE seasons
-                       SET regular_rounds = ?, total_rounds = ?
-                       WHERE season_id = ?""",
-                    (regular_rounds, total_rounds, season_id)
-                )
-                await db.commit()
-
-                await interaction.response.send_message(
-                    f"✅ Updated **Season {season_number}** to {regular_rounds} rounds"
-                )
-        except Exception as e:
-            await interaction.response.send_message(f"❌ Error: {e}", ephemeral=True)
-
     @app_commands.command(name="setround", description="[ADMIN] Skip to a specific round")
     @app_commands.describe(round_number="Round number to skip to")
     async def set_round(self, interaction: discord.Interaction, round_number: int):
@@ -3063,7 +2440,7 @@ class SeasonCommands(commands.Cog):
 
                 if not season:
                     await interaction.response.send_message(
-                        "❌ No active season! Start a season first with `/startseason`.",
+                        "❌ No active season! Start a season first from `/adminmenu`.",
                         ephemeral=True
                     )
                     return
@@ -3090,16 +2467,16 @@ class SeasonCommands(commands.Cog):
                 await db.commit()
 
                 await interaction.response.send_message(
-                    f"✅ Skipped to **{round_name}** of Season {season_number}"
+                    f"✅ Skipped to **{round_name}** of Season {season_number}", ephemeral=True
                 )
         except Exception as e:
             await interaction.response.send_message(f"❌ Error: {e}", ephemeral=True)
 
     @app_commands.command(name="endseason", description="[ADMIN] End the current season and create offseason")
-    @app_commands.describe(
-        offseason_weeks=f"How many weeks the offseason lasts - injuries heal during it (default: {DEFAULT_OFFSEASON_WEEKS})"
-    )
-    async def end_season(self, interaction: discord.Interaction, offseason_weeks: int = DEFAULT_OFFSEASON_WEEKS):
+    async def end_season(self, interaction: discord.Interaction):
+        """The offseason's length is the one saved on this season's row (set
+        in the fixture generator's Season Length form for the next season),
+        or DEFAULT_OFFSEASON_WEEKS if none was set."""
         # Deferred immediately - post_season_summaries below sends one
         # embed per team (a real channel.send per team, not batched), which
         # can easily run past Discord's 3-second initial-response window
@@ -3108,15 +2485,12 @@ class SeasonCommands(commands.Cog):
         # interaction" / 404). Every response from here on uses
         # interaction.followup.send, not interaction.response.send_message.
         await interaction.response.defer(ephemeral=True)
-        if offseason_weeks < 0:
-            await interaction.followup.send("❌ The offseason can't be shorter than 0 weeks.", ephemeral=True)
-            return
         try:
             async with aiosqlite.connect(DB_PATH) as db:
                 # Get active season
                 cursor = await db.execute(
-                    """SELECT season_id, season_number, regular_rounds, current_round, total_rounds FROM seasons
-                       WHERE status = 'active' LIMIT 1"""
+                    """SELECT season_id, season_number, regular_rounds, current_round, total_rounds, offseason_weeks
+                       FROM seasons WHERE status = 'active' LIMIT 1"""
                 )
                 season = await cursor.fetchone()
 
@@ -3127,17 +2501,13 @@ class SeasonCommands(commands.Cog):
                     )
                     return
 
-                season_id, season_number, current_regular_rounds, ending_current_round, ending_total_rounds = season
+                (season_id, season_number, current_regular_rounds, ending_current_round, ending_total_rounds,
+                 offseason_weeks) = season
+                if offseason_weeks is None:
+                    offseason_weeks = DEFAULT_OFFSEASON_WEEKS
 
-                # Placeholder only - the actual round count for the next
-                # season is chosen at /startseason time (that's the ONE
-                # place it's set now, overriding whatever's stored here
-                # regardless), moved there since it makes more sense to
-                # choose a season's length when it's actually starting
-                # rather than when the previous one ends. Using the
-                # ending season's own regular_rounds here just keeps this
-                # row's numbers sane in the meantime, matching
-                # ensure_future_seasons_exist's own placeholder convention.
+                # Only used if the next season's row doesn't exist yet - its
+                # length is then set in the fixture generator.
                 next_season_rounds = current_regular_rounds
 
                 # Force-resolve any injury or report still TBC
@@ -3244,7 +2614,8 @@ class SeasonCommands(commands.Cog):
                 # row, never its draft (see _ensure_season_draft_and_picks's
                 # own docstring for why this was split out: a season row
                 # existing does NOT imply its draft/picks do).
-                cursor = await db.execute("SELECT team_id, team_name FROM teams ORDER BY team_name")
+                cursor = await db.execute(
+                    "SELECT team_id, team_name FROM teams WHERE team_name != 'Draft Pool' ORDER BY team_name")
                 teams = await cursor.fetchall()
                 if teams and await _ensure_season_draft_and_picks(db, next_season_num, teams):
                     await db.commit()
@@ -3260,69 +2631,12 @@ class SeasonCommands(commands.Cog):
                         message += f"\n• Season {future_season} with **{draft_name}**"
 
                 message += f"\n\n**Current Status:** Offseason {season_number}"
-                message += f"\n\nUse `/startseason` when ready to begin Season {next_season_num}."
+                message += f"\n\nUse Start Season in `/adminmenu` when ready to begin Season {next_season_num}."
 
                 await interaction.followup.send(message, ephemeral=True)
         except Exception as e:
             await interaction.followup.send(f"❌ Error: {e}", ephemeral=True)
 
-    @app_commands.command(name="seasonstatus", description="View the current season status")
-    async def current_season(self, interaction: discord.Interaction):
-        try:
-            async with aiosqlite.connect(DB_PATH) as db:
-                # Get active or most recent season
-                cursor = await db.execute(
-                    """SELECT season_number, current_round, regular_rounds, status
-                       FROM seasons
-                       ORDER BY
-                           CASE status
-                               WHEN 'active' THEN 1
-                               WHEN 'offseason' THEN 2
-                               ELSE 3
-                           END,
-                           season_number DESC
-                       LIMIT 1"""
-                )
-                season = await cursor.fetchone()
-
-                if not season:
-                    await interaction.response.send_message(
-                        "No seasons created yet! An admin can start the league with `/startseason`.",
-                        ephemeral=True
-                    )
-                    return
-
-                season_number, current_round, regular_rounds, status = season
-                if status == 'active':
-                    round_name = get_round_name(current_round, regular_rounds)
-                elif status == 'offseason':
-                    round_name = "Offseason"
-                elif status == 'future':
-                    round_name = "Future"
-                else:
-                    round_name = "Season Complete"
-
-                # Build embed
-                if status == 'active':
-                    color = discord.Color.green()
-                    status_text = "🟢 Active"
-                elif status == 'offseason':
-                    color = discord.Color.blue()
-                    status_text = "🔵 Offseason"
-                else:
-                    color = discord.Color.grey()
-                    status_text = "⚫ Completed"
-
-                embed = discord.Embed(
-                    title=f"Season {season_number}",
-                    color=color
-                )
-                embed.add_field(name="Status", value=status_text, inline=True)
-                embed.add_field(name="Current", value=round_name, inline=True)
-
-                await interaction.response.send_message(embed=embed, ephemeral=True)
-        except Exception as e:
-            await interaction.response.send_message(f"❌ Error: {e}", ephemeral=True)
 
 class _AnnounceLineupsMissingView(discord.ui.View):
     """Offered by /announcelineups when one or more teams are blocking the

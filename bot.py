@@ -16,6 +16,9 @@ intents.members = True
 bot = commands.Bot(command_prefix=commands.when_mentioned, intents=intents, help_command=None)
 
 # Initialize database
+from commands.free_agency_commands import BID_CONFIRMATIONS_TABLE_SQL
+
+
 async def init_db():
     async with aiosqlite.connect(DB_PATH) as db:
         # Create Players table
@@ -307,6 +310,11 @@ async def init_db():
                 tackles INTEGER DEFAULT 0,
                 spoils INTEGER DEFAULT 0,
                 hitouts INTEGER DEFAULT 0,
+                rebound_50s INTEGER DEFAULT 0,
+                intercept_marks INTEGER DEFAULT 0,
+                clearances INTEGER DEFAULT 0,
+                score_involvements INTEGER DEFAULT 0,
+                position_name TEXT,
                 brownlow_votes INTEGER DEFAULT 0,
                 best_fairest_votes INTEGER DEFAULT 0,
                 FOREIGN KEY (match_id) REFERENCES matches(match_id),
@@ -394,6 +402,10 @@ async def init_db():
             )
         ''')
 
+        # Teams that have confirmed (locked in) their bids this bidding
+        # period - see free_agency_commands.AuctionsMenuView.
+        await db.execute(BID_CONFIRMATIONS_TABLE_SQL)
+
         # Create Free Agency Results table (for tracking winning bids and matches)
         await db.execute('''
             CREATE TABLE IF NOT EXISTS free_agency_results (
@@ -404,6 +416,7 @@ async def init_db():
                 winning_team_id INTEGER,
                 winning_bid INTEGER,
                 matched BOOLEAN DEFAULT 0,
+                confirmed_at TIMESTAMP,
                 compensation_band INTEGER,
                 compensation_pick_id INTEGER,
                 FOREIGN KEY (season_number) REFERENCES seasons(season_number),
@@ -412,6 +425,27 @@ async def init_db():
                 FOREIGN KEY (winning_team_id) REFERENCES teams(team_id),
                 FOREIGN KEY (compensation_pick_id) REFERENCES draft_picks(pick_id),
                 UNIQUE(season_number, player_id)
+            )
+        ''')
+        cursor = await db.execute("PRAGMA table_info(free_agency_results)")
+        if 'confirmed_at' not in [column[1] for column in await cursor.fetchall()]:
+            await db.execute("ALTER TABLE free_agency_results ADD COLUMN confirmed_at TIMESTAMP")
+            print("Added 'confirmed_at' column to free_agency_results table")
+
+        # Free re-sign selections (one row per player a team picks to
+        # re-sign for free; confirmed once the team locks them in)
+        await db.execute('''
+            CREATE TABLE IF NOT EXISTS free_agency_resigns (
+                resign_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                season_number INTEGER NOT NULL,
+                team_id INTEGER NOT NULL,
+                player_id INTEGER NOT NULL,
+                confirmed BOOLEAN DEFAULT 0,
+                confirmed_at TIMESTAMP,
+                FOREIGN KEY (season_number) REFERENCES seasons(season_number),
+                FOREIGN KEY (team_id) REFERENCES teams(team_id),
+                FOREIGN KEY (player_id) REFERENCES players(player_id),
+                UNIQUE(season_number, team_id, player_id)
             )
         ''')
 
@@ -424,6 +458,24 @@ async def init_db():
             )
             print("Created 'Draft Pool' team")
 
+        # Upcoming drafts' picks used to be made for every teams row, the
+        # Draft Pool included - remove those unused picks (renumbering any
+        # draft where one had already been given a place in the order).
+        cursor = await db.execute(
+            """SELECT dp.pick_id, dp.draft_id, dp.pick_number FROM draft_picks dp
+               JOIN teams t ON t.team_id = dp.current_team_id
+               WHERE t.team_name = 'Draft Pool' AND dp.player_selected_id IS NULL""")
+        pool_picks = await cursor.fetchall()
+        if pool_picks:
+            await db.executemany("DELETE FROM draft_picks WHERE pick_id = ?", [(row[0],) for row in pool_picks])
+            for draft_id in {row[1] for row in pool_picks if row[2] is not None}:
+                cursor = await db.execute(
+                    "SELECT pick_id FROM draft_picks WHERE draft_id = ? AND pick_number IS NOT NULL ORDER BY pick_number",
+                    (draft_id,))
+                for number, (pick_id,) in enumerate(await cursor.fetchall(), start=1):
+                    await db.execute("UPDATE draft_picks SET pick_number = ? WHERE pick_id = ?", (number, pick_id))
+            print(f"Removed {len(pool_picks)} draft pick(s) given to the Draft Pool")
+
         # Add plays_like column to players table if it doesn't exist
         cursor = await db.execute("PRAGMA table_info(players)")
         columns = await cursor.fetchall()
@@ -432,6 +484,63 @@ async def init_db():
         if 'plays_like' not in column_names:
             await db.execute("ALTER TABLE players ADD COLUMN plays_like TEXT")
             print("Added 'plays_like' column to players table")
+
+        # established_cap: the most a player who was already in the league
+        # when player development began can grow to - set by the first
+        # preseason, NULL for everyone else (see player_development.py).
+        if 'established_cap' not in column_names:
+            await db.execute("ALTER TABLE players ADD COLUMN established_cap INTEGER")
+            print("Added 'established_cap' column to players table")
+        # Trial versions of player development (never used in a real
+        # league) left a 'potential', 'grade' or 'ceiling' column, and a
+        # preseason_changes table without 'old_cap'.
+        for old_column in ('potential', 'grade', 'ceiling'):
+            if old_column in column_names:
+                await db.execute(f"ALTER TABLE players DROP COLUMN {old_column}")
+                print(f"Removed '{old_column}' column from players table")
+        cursor = await db.execute("PRAGMA table_info(preseason_changes)")
+        preseason_columns = [c[1] for c in await cursor.fetchall()]
+        if preseason_columns and 'old_cap' not in preseason_columns:
+            await db.execute("DROP TABLE preseason_changes")
+
+        # Each preseason's changes, one row per player - what the preseason
+        # undo restores, and a record of every player's development.
+        await db.execute('''
+            CREATE TABLE IF NOT EXISTS preseason_changes (
+                change_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                season_number INTEGER NOT NULL,
+                player_id INTEGER NOT NULL,
+                team_id INTEGER,
+                old_ovr INTEGER,
+                new_ovr INTEGER,
+                old_cap INTEGER,
+                new_cap INTEGER,
+                games INTEGER,
+                luck REAL,
+                applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (player_id) REFERENCES players(player_id)
+            )
+        ''')
+
+        # father_son_club_id: the club a father-son prospect is tied to
+        if 'father_son_club_id' not in column_names:
+            await db.execute("ALTER TABLE players ADD COLUMN father_son_club_id INTEGER REFERENCES teams(team_id)")
+            print("Added 'father_son_club_id' column to players table")
+
+        # birth_year: what player ages are worked out from each season.
+        # Players already in the database get one from their current age
+        # (Season 1's year comes from /config's season_1_year, 2016 if unset).
+        if 'birth_year' not in column_names:
+            await db.execute("ALTER TABLE players ADD COLUMN birth_year INTEGER")
+            cursor = await db.execute("SELECT MAX(season_number) FROM seasons")
+            current_season = (await cursor.fetchone())[0]
+            if current_season:
+                cursor = await db.execute("SELECT setting_value FROM settings WHERE setting_key = 'season_1_year'")
+                row = await cursor.fetchone()
+                season_1_year = int(row[0]) if row and row[0] else 2016
+                await db.execute("UPDATE players SET birth_year = ? - age WHERE age IS NOT NULL",
+                                 (season_1_year + current_season - 1,))
+            print("Added 'birth_year' column to players table")
 
         # Add lineups_locked column to seasons table if it doesn't exist -
         # single league-wide flag (not per-team) since /matchsimulation's
@@ -446,7 +555,7 @@ async def init_db():
             print("Added 'lineups_locked' column to seasons table")
 
         # seasons.round_name was a stored copy of get_round_name(current_round,
-        # regular_rounds) - /seasonstatus now works the label out live, so
+        # regular_rounds) - the label is now worked out live wherever it's shown, so
         # drop the column from older databases.
         if 'round_name' in column_names:
             await db.execute("ALTER TABLE seasons DROP COLUMN round_name")
@@ -492,6 +601,20 @@ async def init_db():
             await db.execute("ALTER TABLE scratch_teams ADD COLUMN emoji_id TEXT")
             print("Added 'emoji_id' column to scratch_teams table")
 
+        # Rebound 50s, intercept marks, clearances and score involvements
+        # (match_sim.ROLE_STATS) - matches played before they existed keep 0.
+        cursor = await db.execute("PRAGMA table_info(player_match_stats)")
+        pms_columns = [column[1] for column in await cursor.fetchall()]
+        for column in ("rebound_50s", "intercept_marks", "clearances", "score_involvements"):
+            if column not in pms_columns:
+                await db.execute(f"ALTER TABLE player_match_stats ADD COLUMN {column} INTEGER DEFAULT 0")
+                print(f"Added '{column}' column to player_match_stats table")
+        # The slot each player started the match in (LBP, C, INT3...) - for
+        # the Match Centre's lineups. Matches played before it existed keep NULL.
+        if 'position_name' not in pms_columns:
+            await db.execute("ALTER TABLE player_match_stats ADD COLUMN position_name TEXT")
+            print("Added 'position_name' column to player_match_stats table")
+
         # Fixture tables/columns for /generatefixture - see utils.ensure_fixture_schema.
         await ensure_fixture_schema(db)
         # draft_picks.pick_type - see utils.ensure_draft_pick_schema.
@@ -521,7 +644,14 @@ async def on_ready():
     await bot.load_extension('commands.stats_commands')
     await bot.load_extension('commands.awards_commands')
     await bot.load_extension('commands.fixture_commands')
-    
+    await bot.load_extension('commands.admin_menu_commands')
+
+    # The commands /adminmenu replaced stay in their cogs (the menu runs
+    # their code) but are taken off Discord's command list.
+    from commands.admin_menu_commands import MENU_ONLY_COMMANDS
+    for name in MENU_ONLY_COMMANDS:
+        bot.tree.remove_command(name)
+
     try:
         if GUILD_ID:
             # Sync to specific guild (faster for development)

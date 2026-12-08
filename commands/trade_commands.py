@@ -4,7 +4,7 @@ from discord import app_commands
 import aiosqlite
 import json
 from config import DB_PATH
-from utils import is_admin_user, get_team_emoji, get_team_emoji_str
+from utils import is_admin_user, get_team_emoji, get_team_emoji_str, build_team_options
 # Aliased - PendingTradesView has its own method called add_page_buttons.
 from utils import add_page_buttons as add_standard_page_buttons, add_share_button
 from commands.lineup_commands import clear_departed_players_from_lineups
@@ -300,7 +300,7 @@ class TradeCommands(commands.Cog):
             description: Optional embed description
             footer_prefix: Optional text before "Trade ID: ...", e.g. "Offer 1 of 3 • "
             footer_suffix: Optional text appended to the footer after the trade ID,
-                e.g. " • Use /pendingtrades if the buttons stop working"
+                e.g. " • If the buttons stop working: /adminmenu → ..."
 
         Returns:
             discord.Embed
@@ -524,7 +524,7 @@ class TradeCommands(commands.Cog):
                             init_items=offering_items,
                             recv_items=receiving_items,
                             trade_id=trade_id,
-                            footer_suffix=" • Use /trademenu if the button stops working"
+                            footer_suffix=" • Use /tradehub if the button stops working"
                         )
 
                         # Add response buttons
@@ -655,102 +655,8 @@ class TradeCommands(commands.Cog):
             if own_connection:
                 await db.close()
 
-    async def team_autocomplete(
-        self,
-        interaction: discord.Interaction,
-        current: str,
-    ) -> list[app_commands.Choice[str]]:
-        """Autocomplete for team names (exclude user's own team and Draft Pool)"""
-        # Get user's team
-        user_team_id, _ = await self.get_user_team(interaction.user.id, interaction.guild)
-
-        async with aiosqlite.connect(DB_PATH) as db:
-            if user_team_id:
-                cursor = await db.execute(
-                    "SELECT team_name FROM teams WHERE team_id != ? AND team_name != 'Draft Pool' ORDER BY team_name",
-                    (user_team_id,)
-                )
-            else:
-                cursor = await db.execute("SELECT team_name FROM teams WHERE team_name != 'Draft Pool' ORDER BY team_name")
-            teams = await cursor.fetchall()
-
-        # Filter teams based on what the user has typed
-        choices = []
-        for (team_name,) in teams:
-            if current.lower() in team_name.lower():
-                choices.append(app_commands.Choice(name=team_name, value=team_name))
-
-        # Return up to 25 choices (Discord limit)
-        return choices[:25]
-
-    @app_commands.command(name="tradeoffer", description="Create a trade offer with another team")
-    @app_commands.describe(team="Team you want to trade with")
-    @app_commands.autocomplete(team=team_autocomplete)
-    async def trade_offer(self, interaction: discord.Interaction, team: str):
-        # Check if trade period is active
-        async with aiosqlite.connect(DB_PATH) as db:
-            cursor = await db.execute(
-                "SELECT setting_value FROM settings WHERE setting_key = 'trade_period_active'"
-            )
-            result = await cursor.fetchone()
-
-        if not result or result[0] != "1":
-            await interaction.response.send_message(
-                "❌ The trade period is not currently active!",
-                ephemeral=True
-            )
-            return
-
-        # Get user's team
-        team_id, team_name = await self.get_user_team(interaction.user.id, interaction.guild)
-        if not team_id:
-            await interaction.response.send_message(
-                "❌ You don't have a team role!",
-                ephemeral=True
-            )
-            return
-
-        # Get receiving team info
-        async with aiosqlite.connect(DB_PATH) as db:
-            cursor = await db.execute(
-                "SELECT team_id, team_name FROM teams WHERE team_name = ?",
-                (team,)
-            )
-            receiving_team = await cursor.fetchone()
-
-        if not receiving_team:
-            await interaction.response.send_message(
-                f"❌ Team '{team}' not found. Please select from autocomplete suggestions.",
-                ephemeral=True
-            )
-            return
-
-        receiving_team_id, receiving_team_name = receiving_team
-
-        if receiving_team_id == team_id:
-            await interaction.response.send_message(
-                "❌ You can't trade with yourself!",
-                ephemeral=True
-            )
-            return
-
-        # Create trade menu with receiving team pre-selected
-        view = TradeOfferView(
-            team_id,
-            team_name,
-            interaction.user.id,
-            self.bot,
-            interaction.guild,
-            self,  # parent_cog
-            receiving_team_id=receiving_team_id
-        )
-        await view.initialize()
-        embed = view.create_embed()
-
-        await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
-
-    @app_commands.command(name="trademenu", description="View and manage your team's trade offers")
-    async def trade_menu(self, interaction: discord.Interaction):
+    @app_commands.command(name="tradehub", description="Make trade offers and manage your team's trades")
+    async def trade_hub(self, interaction: discord.Interaction):
         # Get user's team
         team_id, team_name = await self.get_user_team(interaction.user.id, interaction.guild)
         if not team_id:
@@ -831,6 +737,10 @@ class TradeMenuView(discord.ui.View):
 
     def add_main_buttons(self):
         """Add buttons for main view"""
+        make_offer = discord.ui.Button(label="📤 Create Trade Offer", style=discord.ButtonStyle.success, row=0)
+        make_offer.callback = self.make_offer_callback
+        self.add_item(make_offer)
+
         view_incoming = discord.ui.Button(label="Incoming Offers", style=discord.ButtonStyle.primary, row=0)
         view_incoming.callback = self.view_incoming_callback
         self.add_item(view_incoming)
@@ -839,7 +749,7 @@ class TradeMenuView(discord.ui.View):
         view_outgoing.callback = self.view_outgoing_callback
         self.add_item(view_outgoing)
 
-        view_approval = discord.ui.Button(label="Pending Mod Approval", style=discord.ButtonStyle.green, row=1)
+        view_approval = discord.ui.Button(label="Pending Mod Approval", style=discord.ButtonStyle.primary, row=0)
         view_approval.callback = self.view_approval_callback
         self.add_item(view_approval)
 
@@ -847,6 +757,40 @@ class TradeMenuView(discord.ui.View):
         refresh.callback = self.refresh_callback
         self.add_item(refresh)
 
+
+    async def make_offer_callback(self, interaction: discord.Interaction):
+        """Create Trade Offer: pick the team to trade with (in this message),
+        then build the offer (TradeOfferView) - replaces /tradeoffer."""
+        async with aiosqlite.connect(DB_PATH) as db:
+            cursor = await db.execute("SELECT setting_value FROM settings WHERE setting_key = 'trade_period_active'")
+            row = await cursor.fetchone()
+            if not row or row[0] != "1":
+                await interaction.response.send_message("❌ The trade period is not currently active!", ephemeral=True)
+                return
+            cursor = await db.execute(
+                "SELECT team_id, team_name, emoji_id FROM teams WHERE team_id != ? AND team_name != 'Draft Pool' "
+                "ORDER BY team_name", (self.team_id,))
+            teams = await cursor.fetchall()
+        view = _TradePartnerView(self, teams)
+        await interaction.response.edit_message(embed=view.embed(), view=view)
+
+    async def open_offer(self, interaction: discord.Interaction, receiving_team_id):
+        """Opens the offer builder for a trade with this team, in this message."""
+        view = TradeOfferView(self.team_id, self.team_name, interaction.user.id, self.bot, self.guild,
+                              self.parent_cog, receiving_team_id=receiving_team_id, hub=self)
+        await view.initialize()
+        await interaction.response.edit_message(content=None, embed=view.create_embed(), view=view)
+
+    async def back_to_main(self, interaction: discord.Interaction):
+        """Back to the hub's main screen (from Create Trade Offer)."""
+        self.current_view = "main"
+        self.clear_items()
+        embed = await self.create_main_embed()
+        self.add_main_buttons()
+        if interaction.response.is_done():
+            await interaction.edit_original_response(content=None, embed=embed, view=self)
+        else:
+            await interaction.response.edit_message(content=None, embed=embed, view=self)
 
     async def view_incoming_callback(self, interaction: discord.Interaction):
         self.current_view = "incoming"
@@ -870,7 +814,7 @@ class TradeMenuView(discord.ui.View):
     async def create_main_embed(self):
         """Create the main trade menu embed"""
         embed = discord.Embed(
-            title="📊 Trade Management",
+            title="📊 Trade Hub",
             description="━━━━━━━━━━━━━━━━━━",
             color=discord.Color.blue()
         )
@@ -1696,10 +1640,13 @@ class TradeMenuView(discord.ui.View):
 
 
 class PendingTradesView(discord.ui.View):
-    """View for admins to review trades pending approval"""
-    def __init__(self, bot, guild, parent_cog):
+    """View for admins to review trades pending approval. on_back(interaction):
+    if given, a Back button calls it - /adminmenu uses it to return to its
+    Trade Period submenu."""
+    def __init__(self, bot, guild, parent_cog, on_back=None):
         super().__init__(timeout=600)
         self.bot = bot
+        self.on_back = on_back
         self.guild = guild
         self.parent_cog = parent_cog
         self.current_page = 0
@@ -1828,6 +1775,15 @@ class PendingTradesView(discord.ui.View):
         refresh_btn.callback = self.refresh_callback
         self.add_item(refresh_btn)
 
+        if self.on_back is not None:
+            back_btn = discord.ui.Button(label="◀ Back", style=discord.ButtonStyle.secondary, row=2)
+            back_btn.callback = self._back
+            self.add_item(back_btn)
+
+    async def _back(self, interaction: discord.Interaction):
+        self.stop()
+        await self.on_back(interaction)
+
     async def update_view(self, interaction: discord.Interaction):
         """Update the message with current view"""
         self.clear_items()
@@ -1896,9 +1852,49 @@ class PendingTradesView(discord.ui.View):
         await interaction.edit_original_response(embed=embed, view=self)
 
 
+class _TradePartnerView(discord.ui.View):
+    """Create Trade Offer's first step: a dropdown of the other teams, plus
+    Back to the hub."""
+    def __init__(self, hub, teams):
+        super().__init__(timeout=600)
+        self.hub = hub
+        select = discord.ui.Select(placeholder="Choose a team to trade with...", row=0,
+                                   options=build_team_options(hub.bot, teams))
+        select.callback = self._picked
+        self.select = select
+        self.add_item(select)
+        back = discord.ui.Button(label="← Back to Hub", style=discord.ButtonStyle.secondary, row=1)
+        back.callback = self._back
+        self.add_item(back)
+
+    def embed(self):
+        return discord.Embed(title="📤 Create Trade Offer", description="Pick the team you want to trade with.",
+                             color=discord.Color.blue())
+
+    async def _picked(self, interaction: discord.Interaction):
+        self.stop()
+        await self.hub.open_offer(interaction, int(self.select.values[0]))
+
+    async def _back(self, interaction: discord.Interaction):
+        self.stop()
+        await self.hub.back_to_main(interaction)
+
+
+class _BackToHubView(discord.ui.View):
+    """A lone "← Back to Hub" button, under a sent trade offer."""
+    def __init__(self, hub):
+        super().__init__(timeout=600)
+        self.hub = hub
+
+    @discord.ui.button(label="← Back to Hub", style=discord.ButtonStyle.secondary)
+    async def back(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.stop()
+        await self.hub.back_to_main(interaction)
+
+
 class TradeOfferView(discord.ui.View):
     """Streamlined trade offer interface - everything updates in one message"""
-    def __init__(self, initiating_team_id, initiating_team_name, user_id, bot, guild, parent_cog, is_counter_offer=False, original_trade_id=None, receiving_team_id=None):
+    def __init__(self, initiating_team_id, initiating_team_name, user_id, bot, guild, parent_cog, is_counter_offer=False, original_trade_id=None, receiving_team_id=None, hub=None):
         super().__init__(timeout=600)
         self.initiating_team_id = initiating_team_id
         self.initiating_team_name = initiating_team_name
@@ -1909,6 +1905,9 @@ class TradeOfferView(discord.ui.View):
         self.is_counter_offer = is_counter_offer
         self.original_trade_id = original_trade_id
         self.receiving_team_id = receiving_team_id
+        # The /tradehub this offer was opened from (Create Trade Offer), if
+        # any - Cancel and a sent offer then lead back to it.
+        self.hub = hub
         self.receiving_team_name = None
         self.initiating_emoji = None
         self.receiving_emoji = None
@@ -2178,7 +2177,11 @@ class TradeOfferView(discord.ui.View):
         await self.update_view(interaction)
 
     async def cancel_callback(self, interaction: discord.Interaction):
-        """Cancel the trade offer"""
+        """Cancel the trade offer - back to the hub if it was opened from one."""
+        self.stop()
+        if self.hub is not None:
+            await self.hub.back_to_main(interaction)
+            return
         await interaction.response.edit_message(content="Trade offer cancelled.", embed=None, view=None)
 
     async def send_callback(self, interaction: discord.Interaction):
@@ -2301,7 +2304,7 @@ class TradeOfferView(discord.ui.View):
                     init_items=offering_items,
                     recv_items=receiving_items,
                     trade_id=trade_id,
-                    footer_suffix=" • Use /trademenu if the button stops working"
+                    footer_suffix=" • Use /tradehub if the button stops working"
                 )
 
                 # Add response buttons
@@ -2330,7 +2333,9 @@ class TradeOfferView(discord.ui.View):
                 log_message = f"{initiating_emoji_str}sent {receiving_emoji_str}a {action_type} (Trade ID: {trade_id}) - {interaction.user.mention}"
                 await log_channel.send(log_message)
 
-        await interaction.edit_original_response(content="✅ **Trade offer sent!**", embed=self.create_embed(), view=None)
+        await interaction.edit_original_response(
+            content="✅ **Trade offer sent!**", embed=self.create_embed(),
+            view=_BackToHubView(self.hub) if self.hub is not None else None)
 
 
 class OfferingPlayerSelect(discord.ui.Select):
@@ -2703,7 +2708,7 @@ class TradeResponseView(discord.ui.View):
                 init_items=initiating_items,
                 recv_items=receiving_items,
                 trade_id=self.trade_id,
-                footer_suffix=" • Use /pendingtrades if the buttons stop working"
+                footer_suffix=" • If the buttons stop working: /adminmenu → Trade Period → Pending Trades"
             )
 
             view = RespondToTradeView(self.trade_id, self.bot)

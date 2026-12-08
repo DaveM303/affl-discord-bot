@@ -7,11 +7,12 @@ then generates, previews round by round, re-rolls as often as they like,
 and saves. Every input is saved as it's entered, so nothing is lost if the
 menu times out.
 
-Stadium Settings hold the grounds (name, capacity, state), each team's home
-and alternate ground and crowd draw (1-5), each state's finals ground, the
-Grand Final ground, and the blockbuster rating - see
-fixture_generator.assign_grounds for how a game's ground is chosen, and
-utils.finals_ground_name for finals.
+Stadium Settings hold the grounds (name, abbreviation, capacity, state),
+each team's home ground, each state's finals ground and the Grand Final
+ground. Which games go to which ground beyond that - the MCG matchups,
+Essendon and Carlton's MCG games, the small grounds and so on - are the
+league's ground rules in fixture_rules.py (see resolve_ground_rules and
+fixture_generator.assign_grounds); finals use utils.finals_ground_name.
 
 Saving writes each round's games in play order (see
 fixture_generator.assign_timeslots), so everything that lists matches by
@@ -30,7 +31,8 @@ from discord.ext import commands
 
 import fixture_generator as fg
 from config import DB_PATH, ADMIN_ROLE_ID
-from utils import is_admin_user, build_team_options, fetch_teams_for_dropdown, get_team_emoji_str, add_page_buttons
+from utils import (is_admin_user, build_team_options, fetch_teams_for_dropdown, get_team_emoji_str, add_page_buttons,
+                   DEFAULT_OFFSEASON_WEEKS)
 
 PREVIEW_ROUNDS_PER_PAGE = 4
 MENU_TIMEOUT_SECONDS = 900
@@ -40,11 +42,8 @@ MATCH_NAME_MAX_LENGTH = 40
 NO_GROUND = "none"
 # One dropdown holds 25 options, and ground dropdowns need one for "none".
 MAX_GROUNDS = 24
-CROWD_DRAWS = (1, 2, 3, 4, 5)
-DEFAULT_CROWD_DRAW = 3
-DEFAULT_BLOCKBUSTER_DRAW = 5
-# Blockbuster rating meaning "no blockbusters" - no team is rated this high.
-NO_BLOCKBUSTERS = 6
+# Longest abbreviation a ground can have ("Marvel", "GMHBA").
+MAX_ABBREVIATION_LENGTH = 8
 
 
 class FixtureContext:
@@ -53,7 +52,7 @@ class FixtureContext:
 
     def __init__(self, bot, season_id, season_number, regular_rounds, teams, ladder_order, ladder_note,
                  derbies, marquees, unplayed_games, grounds=(), team_grounds=None, state_finals=None,
-                 grand_final_ground=None, blockbuster_draw=DEFAULT_BLOCKBUSTER_DRAW, marquee_grounds=None,
+                 grand_final_ground=None, marquee_grounds=None,
                  random_hosts=()):
         self.bot = bot
         self.season_id = season_id
@@ -71,11 +70,10 @@ class FixtureContext:
         self.unplayed_games = unplayed_games  # regular-round games already saved for this season
         self.grounds = list(grounds)  # [(ground_id, name, capacity or None, state or None)]
         self.ground_names = {ground_id: name for ground_id, name, _, _ in self.grounds}
-        # {team_id: (home_id, alternate_id, crowd_draw, alternate_games, alternate_opponents tuple)}
-        self.team_grounds = team_grounds or {}
+        self.ground_abbreviations = {}  # {ground_id: abbreviation} - set by load_context
+        self.team_grounds = team_grounds or {}  # {team_id: home ground_id}
         self.state_finals = state_finals or {}  # {state: ground_id}
         self.grand_final_ground = grand_final_ground  # ground_id or None
-        self.blockbuster_draw = blockbuster_draw
         self.marquee_grounds = marquee_grounds or {}  # {marquee_id: ground_id} - pinned grounds only
         self.random_hosts = set(random_hosts)  # marquee_ids whose host the generator picks
 
@@ -137,12 +135,16 @@ class FixtureContext:
     def ground_name(self, ground_id):
         return self.ground_names.get(ground_id) if ground_id is not None else None
 
-    def team_setup(self, team_id):
-        """(home_id, alternate_id, crowd_draw, alternate_games, alternate_opponents) - defaults if unset."""
-        return self.team_grounds.get(team_id, (None, None, DEFAULT_CROWD_DRAW, 0, CROWD_DRAWS))
+    def ground_short(self, ground_id):
+        """The ground's abbreviation for fixture lists, else its full name."""
+        return self.ground_abbreviations.get(ground_id) or self.ground_name(ground_id)
+
+    def home_ground(self, team_id):
+        """The team's home ground_id, or None if it has none set."""
+        return self.team_grounds.get(team_id)
 
     def teams_with_grounds(self):
-        return sum(1 for team_id, _, _ in self.teams if self.team_setup(team_id)[0] is not None)
+        return sum(1 for team_id, _, _ in self.teams if self.home_ground(team_id) is not None)
 
     def game_names(self, rows):
         """{(round_number, home_id, away_id): special name} - a marquee
@@ -167,24 +169,9 @@ def describe_marquee(ctx, row, display=True, random_host=None):
     game = ctx.game_display(h, a) if display else ctx.game_text(h, a)
     if random_host if random_host is not None else marquee_id in ctx.random_hosts:
         game += " (🎲 host)"
-    ground = ctx.ground_name(ctx.marquee_grounds.get(marquee_id))
+    ground = ctx.ground_short(ctx.marquee_grounds.get(marquee_id))
     return (f"{round_label(r)} · {game}" + (f" · {t}" if t else "") + (f" · @ {ground}" if ground else "")
             + (name_tag(name, display) if name else ""))
-
-
-def draws_text(draws):
-    """(4, 5) -> "4-5", (1, 3) -> "1, 3", all five -> "any"."""
-    draws = sorted(draws)
-    if tuple(draws) == CROWD_DRAWS:
-        return "any"
-    if draws == list(range(draws[0], draws[-1] + 1)) and len(draws) > 1:
-        return f"{draws[0]}-{draws[-1]}"
-    return ", ".join(str(d) for d in draws)
-
-
-def parse_draws(text):
-    draws = tuple(sorted({int(part) for part in (text or "").split(",") if part.strip().isdigit()} & set(CROWD_DRAWS)))
-    return draws or CROWD_DRAWS
 
 
 def name_tag(name, display=True):
@@ -317,46 +304,95 @@ async def load_context(db, season_id, bot):
 
     cursor = await db.execute("SELECT ground_id, name, capacity, state FROM grounds ORDER BY name COLLATE NOCASE")
     grounds = await cursor.fetchall()
-    cursor = await db.execute(
-        """SELECT team_id, home_ground_id, alternate_ground_id, crowd_draw, alternate_games, alternate_opponents
-           FROM team_grounds"""
-    )
-    team_grounds = {
-        team_id: (home, alternate, draw, alternate_games, parse_draws(opponents))
-        for team_id, home, alternate, draw, alternate_games, opponents in await cursor.fetchall()
-    }
-    cursor = await db.execute("SELECT state, ground_id FROM state_finals_grounds")
-    state_finals = dict(await cursor.fetchall())
-    grand_final_ground = await get_int_setting(db, "grand_final_ground_id")
-    blockbuster_draw = await get_int_setting(db, "blockbuster_draw") or DEFAULT_BLOCKBUSTER_DRAW
+    # Home and finals grounds are written in fixture_rules.py, by name.
+    import fixture_rules
+    ground_ids = {name.lower(): ground_id for ground_id, name, _, _ in grounds}
+    team_grounds = {team_id: ground_ids.get((fixture_rules.home_ground(name) or "").lower())
+                    for team_id, name, _ in teams}
+    team_grounds = {team_id: g for team_id, g in team_grounds.items() if g is not None}
+    state_finals = {state: ground_ids[g.lower()] for state, g in fixture_rules.STATE_FINALS_GROUNDS.items()
+                    if g.lower() in ground_ids}
+    grand_final_ground = ground_ids.get(fixture_rules.GRAND_FINAL_GROUND.lower())
     cursor = await db.execute("SELECT marquee_id, ground_id FROM fixture_marquees WHERE ground_id IS NOT NULL")
     marquee_grounds = dict(await cursor.fetchall())
     cursor = await db.execute("SELECT marquee_id FROM fixture_marquees WHERE random_host = 1")
     random_hosts = [row[0] for row in await cursor.fetchall()]
 
-    return FixtureContext(bot, season_id, season_number, regular_rounds, teams, ladder_order, ladder_note,
-                          derbies, marquees, unplayed_games, grounds, team_grounds, state_finals,
-                          grand_final_ground, blockbuster_draw, marquee_grounds, random_hosts)
+    ctx = FixtureContext(bot, season_id, season_number, regular_rounds, teams, ladder_order, ladder_note,
+                         derbies, marquees, unplayed_games, grounds, team_grounds, state_finals,
+                         grand_final_ground, marquee_grounds, random_hosts)
+    # The offseason before this season belongs to the season before it
+    # (seasons.offseason_weeks - what /endseason and /startseason use).
+    # None = there's no season before it.
+    cursor = await db.execute(
+        "SELECT season_id, offseason_weeks FROM seasons WHERE season_number = ?", (season_number - 1,))
+    previous_season = await cursor.fetchone()
+    ctx.previous_season_id = previous_season[0] if previous_season else None
+    cursor = await db.execute("SELECT ground_id, abbreviation FROM grounds WHERE abbreviation IS NOT NULL "
+                              "AND abbreviation != ''")
+    ctx.ground_abbreviations = dict(await cursor.fetchall())
+    ctx.offseason_weeks = (None if previous_season is None
+                           else previous_season[1] if previous_season[1] is not None else DEFAULT_OFFSEASON_WEEKS)
+    return ctx
 
 
-async def get_int_setting(db, key):
-    cursor = await db.execute("SELECT setting_value FROM settings WHERE setting_key = ?", (key,))
-    row = await cursor.fetchone()
-    try:
-        return int(row[0]) if row and row[0] is not None else None
-    except ValueError:
-        return None
+def resolve_ground_rules(ctx, rng):
+    """fixture_rules.py's rules as a fixture_generator.GroundRules - team
+    and ground names turned into ids (capitals ignored). Raises
+    FixtureGenerationError naming any it can't find."""
+    import fixture_rules as rules
 
+    team_ids = {name.lower(): team_id for team_id, name, _ in ctx.teams}
+    ground_ids = {name.lower(): ground_id for ground_id, name, _, _ in ctx.grounds}
+    missing = set()
 
-async def set_setting(db, key, value):
-    if value is None:
-        await db.execute("DELETE FROM settings WHERE setting_key = ?", (key,))
+    def team(name):
+        if name.lower() not in team_ids:
+            missing.add(f"team \"{name}\"")
+        return team_ids.get(name.lower())
+
+    def ground(name):
+        if name.lower() not in ground_ids:
+            missing.add(f"ground \"{name}\"")
+        return ground_ids.get(name.lower())
+
+    for team_id, name, _ in ctx.teams:
+        home_name = rules.home_ground(name)
+        if home_name is None:
+            missing.add(f"no home ground for {name}")
+        else:
+            ground(home_name)
+    vic = {team(name) for name in rules.VIC}
+    interstate = {team_id for team_id, _, _ in ctx.teams} - vic
+    groups = {rules.INTERSTATE: interstate,
+              rules.LOW_DRAWING: interstate | {team(name) for name in rules.SMALL_VIC}}
+
+    def group(names):
+        return groups[names] if isinstance(names, str) else {team(name) for name in names}
+
+    geelong = rules.GEELONG_MCG
+    always = [team(name) for name in geelong["always"]]
+    best = [team(name) for name in geelong["then_best_of"]]
+    if ctx.ladder_order:
+        best.sort(key=lambda t: ctx.ladder_order.index(t) if t in ctx.ladder_order else len(ctx.ladder_order))
     else:
-        await db.execute(
-            "INSERT INTO settings (setting_key, setting_value) VALUES (?, ?) "
-            "ON CONFLICT(setting_key) DO UPDATE SET setting_value = excluded.setting_value",
-            (key, str(value)),
-        )
+        rng.shuffle(best)
+    capped = [(team(geelong["team"]), ground(geelong["ground"]),
+               always + [t for t in best if t not in always], geelong["max_games"])]
+
+    built = fg.GroundRules(
+        home={team_id: ctx.home_ground(team_id) for team_id, _, _ in ctx.teams},
+        matchups=[(group(homes), group(aways), ground(at)) for homes, aways, at in rules.MATCHUP_GROUNDS],
+        capped=capped,
+        quotas=[(team(name), ground(at), games, group(opponents))
+                for name, at, games, opponents in rules.HOME_GAMES_AT],
+        away_minimums=[(group(teams), ground(at), games) for teams, at, games in rules.AWAY_GAMES_AT],
+    )
+    if missing:
+        raise fg.FixtureGenerationError(
+            "fixture_rules.py names " + ", ".join(sorted(missing)) + " - not in the league or Stadium Settings. "
+            "Fix the name in fixture_rules.py (or the ground's name in Stadium Settings).")
+    return built
 
 
 def build_fixture(ctx):
@@ -365,8 +401,7 @@ def build_fixture(ctx):
     None), each round in play order. Raises
     fixture_generator.FixtureGenerationError."""
     rng = random.Random()
-    capacity = {ground_id: capacity for ground_id, _, capacity, _ in ctx.grounds}
-    team_grounds = {team_id: fg.TeamGrounds(*ctx.team_setup(team_id)) for team_id, _, _ in ctx.teams}
+    ground_rules = resolve_ground_rules(ctx, rng)
 
     def timeslots_and_grounds(fixture):
         # Run for each generated fixture: one whose grounds can't all fit
@@ -377,7 +412,7 @@ def build_fixture(ctx):
         rows = fg.assign_timeslots(fixture, ladder_order=ctx.ladder_order, marquee_slots=marquee_slots, rng=rng)
         pinned_grounds = {game_of[marquee_id]: ground_id
                           for marquee_id, ground_id in ctx.marquee_grounds.items() if marquee_id in game_of}
-        return fg.assign_grounds(rows, team_grounds, capacity, ctx.blockbuster_draw, pinned_grounds,
+        return fg.assign_grounds(rows, ground_rules, pinned_grounds,
                                  pinned_slots=marquee_slots,
                                  home_ground_pairs=[(a, b) for _, a, b, _ in ctx.derbies], rng=rng)
 
@@ -458,6 +493,8 @@ def marquee_ground_problem(ctx, marquee_id, ground_id, round_number, timeslot):
 
 def menu_embed(ctx, error=None):
     lines = [f"**{ctx.regular_rounds} rounds, {len(ctx.teams)} teams.**"]
+    if ctx.offseason_weeks is not None:
+        lines.append(f"Offseason before it: **{ctx.offseason_weeks} weeks**.")
     if ctx.rematches > 0:
         lines.append(
             f"Rounds 1-{ctx.fresh_rounds}: everyone plays everyone once. "
@@ -469,7 +506,8 @@ def menu_embed(ctx, error=None):
         lines.append(f"Stadiums: {len(ctx.grounds)} grounds, {ctx.teams_with_grounds()}/{len(ctx.teams)} "
                      "teams have a home ground.")
     else:
-        lines.append("Stadiums: none set up, so games get no ground - see **Stadium Settings**.")
+        lines.append("Stadiums: none set up, so games get no ground - see `/adminmenu` → Fixtures → "
+                     "**Stadium Settings**.")
     if ctx.unplayed_games:
         lines.append(f"\n:exclamation: This season already has a fixture ({ctx.unplayed_games} games, none "
                      "played). Saving a new one replaces it.")
@@ -508,26 +546,38 @@ class FixtureCommands(commands.Cog):
 
     @app_commands.command(name="generatefixture", description="[ADMIN] Generate and save a season's fixture")
     async def generate_fixture(self, interaction: discord.Interaction):
-        async with aiosqlite.connect(DB_PATH) as db:
-            seasons = await fetch_fixture_seasons(db)
-            if not seasons:
-                await interaction.response.send_message(
-                    "❌ No season can be given a fixture - every season has either finished or "
-                    "already started playing.",
-                    ephemeral=True,
-                )
-                return
-            ctx = await load_context(db, seasons[0][0], self.bot)
-        menu = FixtureMenuView(self.bot, seasons, ctx)
-        await interaction.response.send_message(embed=menu_embed(ctx), view=menu, ephemeral=True)
+        menu = await build_fixture_menu(self.bot)
+        if menu is None:
+            await interaction.response.send_message(NO_FIXTURE_SEASON_MESSAGE, ephemeral=True)
+            return
+        await interaction.response.send_message(embed=menu_embed(menu.ctx), view=menu, ephemeral=True)
+
+
+NO_FIXTURE_SEASON_MESSAGE = ("❌ No season can be given a fixture - every season has either finished or "
+                             "already started playing.")
+
+
+async def build_fixture_menu(bot, on_back=None):
+    """The fixture generator's main menu (FixtureMenuView), or None if no
+    season can be given a fixture. on_back: see FixtureMenuView."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        seasons = await fetch_fixture_seasons(db)
+        if not seasons:
+            return None
+        ctx = await load_context(db, seasons[0][0], bot)
+    return FixtureMenuView(bot, seasons, ctx, on_back=on_back)
 
 
 class FixtureMenuView(discord.ui.View):
-    """The main menu: season picker, the saved inputs, and Generate."""
+    """The main menu: season picker, the saved inputs, and Generate.
 
-    def __init__(self, bot, seasons, ctx):
+    on_back(interaction): if given, a Back button calls it to leave the
+    generator - /adminmenu uses it to return to its Fixtures submenu."""
+
+    def __init__(self, bot, seasons, ctx, on_back=None):
         super().__init__(timeout=MENU_TIMEOUT_SECONDS)
         self.bot = bot
+        self.on_back = on_back
         self.seasons = seasons
         self.ctx = ctx
         self.add_item(_SeasonSelect(self))
@@ -540,19 +590,31 @@ class FixtureMenuView(discord.ui.View):
         marquees_btn.callback = self._marquees
         self.add_item(marquees_btn)
 
-        stadiums_btn = discord.ui.Button(label="🏟️ Stadium Settings", style=discord.ButtonStyle.secondary, row=1)
-        stadiums_btn.callback = self._stadiums
-        self.add_item(stadiums_btn)
+        length_btn = discord.ui.Button(label="📏 Season Length", style=discord.ButtonStyle.secondary, row=1)
+        length_btn.callback = self._season_length
+        self.add_item(length_btn)
 
         generate_btn = discord.ui.Button(label="🎲 Generate", style=discord.ButtonStyle.primary, row=1)
         generate_btn.callback = self._generate
         self.add_item(generate_btn)
 
+        if on_back is not None:
+            back_btn = discord.ui.Button(label="◀ Back", style=discord.ButtonStyle.secondary, row=2)
+            back_btn.callback = self._back
+            self.add_item(back_btn)
+
+    async def _back(self, interaction):
+        self.stop()
+        await self.on_back(interaction)
+
     async def reopen(self, interaction, season_id=None):
         async with aiosqlite.connect(DB_PATH) as db:
             ctx = await load_context(db, season_id or self.ctx.season_id, self.bot)
-        menu = FixtureMenuView(self.bot, self.seasons, ctx)
+        menu = FixtureMenuView(self.bot, self.seasons, ctx, on_back=self.on_back)
         await interaction.response.edit_message(content=None, embed=menu_embed(ctx), view=menu)
+
+    async def _season_length(self, interaction):
+        await interaction.response.send_modal(SeasonLengthModal(self))
 
     async def _derbies(self, interaction):
         view = DerbiesView(self)
@@ -562,21 +624,99 @@ class FixtureMenuView(discord.ui.View):
         view = MarqueesView(self)
         await interaction.response.edit_message(embed=view.embed(), view=view)
 
-    async def _stadiums(self, interaction):
-        view = StadiumSettingsView(self)
-        await interaction.response.edit_message(embed=view.embed(), view=view)
-
     async def _generate(self, interaction):
-        await interaction.response.defer()
+        await show_generating(interaction, self, self.ctx.season_number)
         async with aiosqlite.connect(DB_PATH) as db:
             ctx = await load_context(db, self.ctx.season_id, self.bot)
         try:
             rows = await asyncio.to_thread(build_fixture, ctx)
         except fg.FixtureGenerationError as e:
-            await interaction.edit_original_response(content=None, embed=menu_embed(ctx, error=e), view=self)
+            menu = FixtureMenuView(self.bot, self.seasons, ctx, on_back=self.on_back)
+            await interaction.edit_original_response(content=None, embed=menu_embed(ctx, error=e), view=menu)
             return
         preview = PreviewView(self, ctx, rows)
         await interaction.edit_original_response(content=None, embed=preview.embed(), view=preview)
+
+
+MAX_SEASON_ROUNDS = 50
+
+
+class SeasonLengthModal(discord.ui.Modal):
+    """The one place a season's length is set: its regular-season rounds,
+    and the length of the offseason before it (stored on the season before
+    it, which /endseason and /startseason read). Changing the rounds clears
+    a fixture already saved for the old length."""
+
+    def __init__(self, menu):
+        ctx = menu.ctx
+        super().__init__(title=f"Season {ctx.season_number} Length")
+        self.menu = menu
+        self.rounds = discord.ui.TextInput(label="Regular-season rounds", default=str(ctx.regular_rounds),
+                                           max_length=2)
+        self.add_item(self.rounds)
+        self.weeks = None
+        if ctx.offseason_weeks is not None:
+            self.weeks = discord.ui.TextInput(label=f"Offseason before it (weeks)", default=str(ctx.offseason_weeks),
+                                              max_length=2)
+            self.add_item(self.weeks)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        from commands.season_commands import FINALS_ROUNDS
+        ctx = self.menu.ctx
+        try:
+            rounds = int(self.rounds.value.strip())
+            weeks = int(self.weeks.value.strip()) if self.weeks is not None else None
+        except ValueError:
+            await interaction.response.send_message("❌ Both values must be whole numbers.", ephemeral=True)
+            return
+        if not 1 <= rounds <= MAX_SEASON_ROUNDS:
+            await interaction.response.send_message(
+                f"❌ A season needs between 1 and {MAX_SEASON_ROUNDS} regular-season rounds.", ephemeral=True)
+            return
+        if weeks is not None and weeks < 0:
+            await interaction.response.send_message("❌ The offseason can't be shorter than 0 weeks.", ephemeral=True)
+            return
+
+        cleared = 0
+        async with aiosqlite.connect(DB_PATH) as db:
+            # Re-checked: only a season with no game played can change length.
+            cursor = await db.execute(
+                "SELECT COUNT(*) FROM matches WHERE season_id = ? AND simulated = 1", (ctx.season_id,))
+            if (await cursor.fetchone())[0]:
+                await interaction.response.send_message(
+                    f"❌ Season {ctx.season_number} has already started playing - its length is fixed.", ephemeral=True)
+                return
+            if rounds != ctx.regular_rounds:
+                cursor = await db.execute("DELETE FROM matches WHERE season_id = ?", (ctx.season_id,))
+                cleared = cursor.rowcount
+                await db.execute("UPDATE seasons SET regular_rounds = ?, total_rounds = ? WHERE season_id = ?",
+                                 (rounds, rounds + len(FINALS_ROUNDS), ctx.season_id))
+            if weeks is not None:
+                await db.execute("UPDATE seasons SET offseason_weeks = ? WHERE season_id = ?",
+                                 (weeks, ctx.previous_season_id))
+            await db.commit()
+        await self.menu.reopen(interaction)
+        if cleared:
+            await interaction.followup.send(
+                f"⚠️ Season {ctx.season_number}'s old {ctx.regular_rounds}-round fixture ({cleared} games) was "
+                f"cleared - generate a new one.", ephemeral=True)
+
+
+async def show_generating(interaction, view, season_number, reroll=False):
+    """Answers a Generate / Re-roll press straight away with a "generating"
+    screen and every button greyed out - building a fixture takes a few
+    seconds, and the screen would otherwise sit unchanged with no sign
+    anything was happening (or invite a second press). The caller then
+    replaces it with the result."""
+    for item in view.children:
+        item.disabled = True
+    embed = discord.Embed(
+        title=f"Season {season_number} Fixture",
+        description=("🎲 **Re-rolling the fixture...**" if reroll else "🎲 **Generating the fixture...**")
+        + "\n\nThis takes a few seconds.",
+        color=discord.Color.gold(),
+    )
+    await interaction.response.edit_message(content=None, embed=embed, view=view)
 
 
 class _SeasonSelect(discord.ui.Select):
@@ -719,7 +859,7 @@ class MarqueesView(discord.ui.View):
     the same dropdowns, pre-filled with its current details."""
 
     def __init__(self, menu, round_number=None, home=None, away=None, timeslot=None, editing=None,
-                 random_host=False):
+                 random_host=False, ground=None):
         super().__init__(timeout=MENU_TIMEOUT_SECONDS)
         self.menu = menu
         self.ctx = menu.ctx
@@ -728,6 +868,9 @@ class MarqueesView(discord.ui.View):
         self.away = away
         self.timeslot = timeslot
         self.random_host = random_host
+        # Adding: the ground picked for the new game (saved with it), or
+        # None for the home team's usual ground. Editing uses the saved one.
+        self.ground = ground
         # Dropped back to adding if the game being edited no longer exists.
         self.editing = editing if any(row[0] == editing for row in self.ctx.marquees) else None
 
@@ -740,9 +883,12 @@ class MarqueesView(discord.ui.View):
         host_button = ("🎲 Host: Random" if random_host else "🏠 Host: Set", discord.ButtonStyle.secondary,
                        self._toggle_host, False)
         if self.editing is None:
+            ground_label = (f"🏟️ Ground: {self.ctx.ground_short(ground)}"[:80] if ground is not None
+                            else "🏟️ Ground...")
             buttons = [
                 ("Add Marquee Game", discord.ButtonStyle.success, self._add, not picks_complete),
                 host_button,
+                (ground_label, discord.ButtonStyle.primary, self._ground, not self.ctx.grounds),
                 ("Edit...", discord.ButtonStyle.primary, self._choose_edit, not self.ctx.marquees),
                 ("← Back", discord.ButtonStyle.secondary, self._back, False),
             ]
@@ -800,13 +946,14 @@ class MarqueesView(discord.ui.View):
             self.menu.ctx = await load_context(db, self.ctx.season_id, self.menu.bot)
         if keep_picks:
             view = MarqueesView(self.menu, self.round_number, self.home, self.away, self.timeslot, self.editing,
-                                self.random_host)
+                                self.random_host, self.ground)
         else:
             view = MarqueesView(self.menu)
         await interaction.response.edit_message(embed=view.embed(note), view=view)
 
     async def _add(self, interaction):
-        problem = marquee_problem(self.ctx, self.round_number, self.home, self.away, self.timeslot)
+        problem = (marquee_problem(self.ctx, self.round_number, self.home, self.away, self.timeslot)
+                   or marquee_ground_problem(self.ctx, None, self.ground, self.round_number, self.timeslot))
         if problem:
             await self.redraw(interaction, f":exclamation: {problem}")
             return
@@ -832,13 +979,17 @@ class MarqueesView(discord.ui.View):
     async def _save(self, interaction, name):
         async with aiosqlite.connect(DB_PATH) as db:
             await db.execute(
-                """INSERT INTO fixture_marquees (round_number, home_team_id, away_team_id, timeslot, name, random_host)
-                   VALUES (?, ?, ?, ?, ?, ?)""",
-                (self.round_number, self.home, self.away, self.timeslot, name or None, int(self.random_host)),
+                """INSERT INTO fixture_marquees (round_number, home_team_id, away_team_id, timeslot, name, random_host,
+                                                ground_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (self.round_number, self.home, self.away, self.timeslot, name or None, int(self.random_host),
+                 self.ground),
             )
             await db.commit()
         saved = describe_marquee(self.ctx, (None, self.round_number, self.home, self.away, self.timeslot, name or None),
                                  random_host=self.random_host)
+        if self.ground is not None:
+            saved += f" · @ {self.ctx.ground_short(self.ground)}"
         await self.redraw(interaction, f"✅ Added {saved}.", keep_picks=False)
 
     async def picked(self, interaction):
@@ -1081,7 +1232,7 @@ class PreviewView(discord.ui.View):
                 game_name = self.names.get((r, home, away))
                 named_display = name_tag(game_name) if game_name else ""
                 named_plain = name_tag(game_name, display=False) if game_name else ""
-                ground = self.ctx.ground_name(ground_id)
+                ground = self.ctx.ground_short(ground_id)
                 at = f" · {ground}" if ground else ""
                 display_lines.append(f"{slot} {self.ctx.game_display(home, away)}{at}{tag}{named_display}")
                 plain_lines.append(f"{slot} {self.ctx.game_text(home, away)}{at}{tag}{named_plain}")
@@ -1098,11 +1249,12 @@ class PreviewView(discord.ui.View):
 
 
     async def _reroll(self, interaction):
-        await interaction.response.defer()
+        await show_generating(interaction, self, self.ctx.season_number, reroll=True)
         try:
             rows = await asyncio.to_thread(build_fixture, self.ctx)
         except fg.FixtureGenerationError as e:
-            await interaction.edit_original_response(content=None, embed=self.embed(error=e), view=self)
+            view = PreviewView(self.menu, self.ctx, self.rows, self.page)
+            await interaction.edit_original_response(content=None, embed=view.embed(error=e), view=view)
             return
         view = PreviewView(self.menu, self.ctx, rows, self.page)
         await interaction.edit_original_response(content=None, embed=view.embed(), view=view)
@@ -1174,21 +1326,48 @@ def picked_ground(value):
     return None if value == NO_GROUND else int(value)
 
 
+class _StadiumSettingsHost:
+    """What Stadium Settings' screens need from the menu they're opened
+    from - the bot, the loaded FixtureContext (they reload it as they save)
+    and a way back (reopen). Stands in for FixtureMenuView now that Stadium
+    Settings opens from /adminmenu → Fixtures rather than the generator."""
+
+    def __init__(self, bot, ctx, on_back):
+        self.bot = bot
+        self.ctx = ctx
+        self.on_back = on_back
+
+    async def reopen(self, interaction, season_id=None):
+        await self.on_back(interaction)
+
+
+async def build_stadium_settings(bot, on_back):
+    """Stadium Settings' main screen. Grounds are league-wide, so any season
+    serves for the context - the next one to get a fixture, else the
+    latest. None if there's no season at all yet. on_back(interaction)
+    leaves it (the admin menu's Fixtures submenu)."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        seasons = await fetch_fixture_seasons(db)
+        season_id = seasons[0][0] if seasons else None
+        if season_id is None:
+            cursor = await db.execute("SELECT season_id FROM seasons ORDER BY season_number DESC LIMIT 1")
+            row = await cursor.fetchone()
+            if row is None:
+                return None
+            season_id = row[0]
+        ctx = await load_context(db, season_id, bot)
+    return StadiumSettingsView(_StadiumSettingsHost(bot, ctx, on_back))
+
+
 class StadiumSettingsView(discord.ui.View):
-    """Grounds, each team's ground setup, and the league-wide ground
-    settings. Saved for every season."""
+    """The grounds (add, edit, delete), plus - read-only - each team's home
+    ground and the ground rules from fixture_rules.py. Saved for every season."""
 
     def __init__(self, menu):
         super().__init__(timeout=MENU_TIMEOUT_SECONDS)
         self.menu = menu
         self.ctx = menu.ctx
 
-        team_select = discord.ui.Select(
-            placeholder="Edit a team's grounds...",
-            options=build_team_options(menu.bot, self.ctx.teams), row=0,
-        )
-        team_select.callback = self._team
-        self.add_item(team_select)
         if self.ctx.grounds:
             ground_select = discord.ui.Select(
                 placeholder="Edit a ground...", options=ground_options(self.ctx, None, "-")[1:], row=1,
@@ -1198,7 +1377,6 @@ class StadiumSettingsView(discord.ui.View):
 
         for label, style, callback, disabled in (
             ("Add Ground", discord.ButtonStyle.success, self._add, len(self.ctx.grounds) >= MAX_GROUNDS),
-            ("League Settings", discord.ButtonStyle.primary, self._league, False),
             ("← Back", discord.ButtonStyle.secondary, self._back, False),
         ):
             button = discord.ui.Button(label=label, style=style, row=2, disabled=disabled)
@@ -1207,28 +1385,25 @@ class StadiumSettingsView(discord.ui.View):
 
     def embed(self, note=None):
         ctx = self.ctx
-        blockbusters = ("off" if ctx.blockbuster_draw >= NO_BLOCKBUSTERS
-                        else f"both teams rated {ctx.blockbuster_draw}+")
-        finals = ", ".join(f"{state}: {ctx.ground_name(g)}" for state, g in sorted(ctx.state_finals.items())) or "none"
+        import fixture_rules
         embed = discord.Embed(
             title="🏟️ Stadium Settings",
             description=(
-                "Each team plays at its home ground, except:\n"
-                "• **Forced double-ups** are always at the home team's home ground.\n"
-                "• **Blockbusters** go to the bigger of the home team's two grounds.\n"
-                "• A team's **alternate ground** hosts the set number of its home games each season, "
-                "against opponents of the crowd draws you allow - on top of any blockbusters there.\n"
-                "• A ground can host an afternoon and a night game on the same day. Any other **clash** "
-                "is fixed by swapping timeslots (never Thursday or Friday night).\n\n"
-                f"Grand Final: **{ctx.ground_name(ctx.grand_final_ground) or 'no set ground'}** · "
-                f"Blockbusters: **{blockbusters}** · State finals grounds: **{finals}**"
+                "Each team plays at its home ground, except for the **ground rules**:\n"
+                + "\n".join(fixture_rules.describe()) + "\n\n"
+                "A ground can host an afternoon and a night game on the same day. Any other clash is fixed "
+                "by swapping timeslots (never Thursday or Friday night).\n\n"
+                "Home grounds are below - they, the ground rules and the finals grounds are set in "
+                "`fixture_rules.py`; the grounds themselves are edited here."
                 + (f"\n\n{note}" if note else "")
             ),
             color=discord.Color.blurple(),
         )
         ground_lines = []
         for ground_id, name, capacity, state in ctx.grounds:
-            parts = [f"**{name}**", f"{capacity:,}" if capacity else "no capacity", state or "no state"]
+            abbreviation = ctx.ground_abbreviations.get(ground_id)
+            parts = [f"**{name}**" + (f" ({abbreviation})" if abbreviation else ""),
+                     f"{capacity:,}" if capacity else "no capacity", state or "no state"]
             ground_lines.append(" · ".join(parts))
         add_list_fields(embed, f"Grounds ({len(ctx.grounds)})", ground_lines, ground_lines, budget=1500)
         team_display, team_plain = [], []
@@ -1236,16 +1411,11 @@ class StadiumSettingsView(discord.ui.View):
             line = self.team_line(team_id)
             team_display.append(f"{ctx.team_display(team_id)} {line}")
             team_plain.append(f"{name}: {line}")
-        add_list_fields(embed, "Teams", team_display, team_plain, budget=2800)
+        add_list_fields(embed, "Home grounds", team_display, team_plain, budget=2800)
         return embed
 
     def team_line(self, team_id):
-        ctx = self.ctx
-        home, alternate, draw, alternate_games, opponents = ctx.team_setup(team_id)
-        line = f"{ctx.ground_name(home) or '*no home ground*'}"
-        if alternate is not None:
-            line += f" / {ctx.ground_name(alternate)} ({alternate_games} v {draws_text(opponents)})"
-        return f"{line} · draw {draw}"
+        return self.ctx.ground_name(self.ctx.home_ground(team_id)) or "*no home ground*"
 
     async def redraw(self, interaction, note=None):
         async with aiosqlite.connect(DB_PATH) as db:
@@ -1253,20 +1423,12 @@ class StadiumSettingsView(discord.ui.View):
         view = StadiumSettingsView(self.menu)
         await interaction.response.edit_message(embed=view.embed(note), view=view)
 
-    async def _team(self, interaction):
-        view = TeamGroundsView(self.menu, int(interaction.data["values"][0]))
-        await interaction.response.edit_message(embed=view.embed(), view=view)
-
     async def _ground(self, interaction):
         view = GroundView(self.menu, int(interaction.data["values"][0]))
         await interaction.response.edit_message(embed=view.embed(), view=view)
 
     async def _add(self, interaction):
         await interaction.response.send_modal(GroundModal(self, None))
-
-    async def _league(self, interaction):
-        view = LeagueSettingsView(self.menu)
-        await interaction.response.edit_message(embed=view.embed(), view=view)
 
     async def _back(self, interaction):
         await self.menu.reopen(interaction)
@@ -1284,10 +1446,14 @@ class GroundModal(discord.ui.Modal):
                                          placeholder="e.g. MCG")
         self.capacity = discord.ui.TextInput(label="Capacity (optional)", required=False, max_length=7,
                                              default=str(current[2]) if current[2] else None,
-                                             placeholder="e.g. 100000 - picks a blockbuster's ground")
+                                             placeholder="e.g. 100000")
         self.state = discord.ui.TextInput(label="State (optional)", required=False, max_length=10,
                                           default=current[3], placeholder="e.g. VIC - used for finals")
-        for item in (self.name, self.capacity, self.state):
+        self.abbreviation = discord.ui.TextInput(
+            label="Abbreviation (optional)", required=False, max_length=MAX_ABBREVIATION_LENGTH,
+            default=stadiums_view.ctx.ground_abbreviations.get(ground_id),
+            placeholder="e.g. MCG - shown in fixture lists")
+        for item in (self.name, self.abbreviation, self.capacity, self.state):
             self.add_item(item)
 
     async def on_submit(self, interaction):
@@ -1295,6 +1461,7 @@ class GroundModal(discord.ui.Modal):
         name = self.name.value.strip()
         capacity_text = self.capacity.value.replace(",", "").strip()
         state = self.state.value.strip().upper() or None
+        abbreviation = self.abbreviation.value.strip() or None
         if capacity_text and not capacity_text.isdigit():
             await view.redraw(interaction, f":exclamation: Capacity must be a number, not \"{capacity_text}\". Not saved.")
             return
@@ -1304,12 +1471,30 @@ class GroundModal(discord.ui.Modal):
             return
         async with aiosqlite.connect(DB_PATH) as db:
             if self.ground_id is None:
-                await db.execute("INSERT INTO grounds (name, capacity, state) VALUES (?, ?, ?)", (name, capacity, state))
+                await db.execute("INSERT INTO grounds (name, capacity, state, abbreviation) VALUES (?, ?, ?, ?)",
+                                 (name, capacity, state, abbreviation))
             else:
-                await db.execute("UPDATE grounds SET name = ?, capacity = ?, state = ? WHERE ground_id = ?",
-                                 (name, capacity, state, self.ground_id))
+                await db.execute(
+                    "UPDATE grounds SET name = ?, capacity = ?, state = ?, abbreviation = ? WHERE ground_id = ?",
+                    (name, capacity, state, abbreviation, self.ground_id))
+                # A match stores its ground by name, so a rename carries
+                # through to every match saved under the old one - otherwise
+                # they'd no longer be recognised as this ground (no
+                # abbreviation in fixture lists, an "unknown" ground in the
+                # Fixture Editor).
+                old_name = view.ctx.ground_name(self.ground_id)
+                if old_name and old_name != name:
+                    await db.execute("UPDATE matches SET ground = ? WHERE ground = ? COLLATE NOCASE",
+                                     (name, old_name))
             await db.commit()
-        await view.redraw(interaction, f"✅ {'Saved' if self.ground_id else 'Added'} **{name}**.")
+        note = f"✅ {'Saved' if self.ground_id else 'Added'} **{name}**."
+        old_name = view.ctx.ground_name(self.ground_id) if self.ground_id else None
+        import fixture_rules
+        if old_name and old_name.lower() != name.lower() and any(
+                n.lower() == old_name.lower() for n in fixture_rules.ground_names()):
+            note += (f"\n:exclamation: `fixture_rules.py` still calls it **{old_name}** - update it there too, "
+                     "or fixtures can't be generated.")
+        await view.redraw(interaction, note)
 
 
 class GroundView(discord.ui.View):
@@ -1334,16 +1519,17 @@ class GroundView(discord.ui.View):
         ctx, ground_id = self.ctx, self.ground_id
         uses = []
         for team_id, _, _ in ctx.teams:
-            home, alternate, *_ = ctx.team_setup(team_id)
-            if home == ground_id:
+            if ctx.home_ground(team_id) == ground_id:
                 uses.append(f"{ctx.team_display(team_id)} home ground")
-            if alternate == ground_id:
-                uses.append(f"{ctx.team_display(team_id)} alternate ground")
         uses += [f"{state} finals ground" for state, g in ctx.state_finals.items() if g == ground_id]
         if ctx.grand_final_ground == ground_id:
             uses.append("Grand Final ground")
         uses += [f"Marquee game: {describe_marquee(ctx, row)}" for row in ctx.marquees
                  if ctx.marquee_grounds.get(row[0]) == ground_id]
+        import fixture_rules
+        name = (ctx.ground_name(ground_id) or "").lower()
+        if any(n.lower() == name for n in fixture_rules.ground_names()) and not uses:
+            uses.append("The ground rules (fixture_rules.py)")
         return uses
 
     def embed(self, note=None):
@@ -1377,264 +1563,41 @@ class GroundView(discord.ui.View):
         await StadiumSettingsView(self.menu).redraw(interaction)
 
 
-class TeamGroundsView(discord.ui.View):
-    """One team's home ground, alternate ground, crowd draw, and alternate-
-    ground games. Every change saves straight away."""
-
-    def __init__(self, menu, team_id):
-        super().__init__(timeout=MENU_TIMEOUT_SECONDS)
-        self.menu = menu
-        self.ctx = menu.ctx
-        self.team_id = team_id
-        home, alternate, draw, alternate_games, opponents = self.ctx.team_setup(team_id)
-
-        self._select(ground_options(self.ctx, home, "No home ground"), "Home ground...", 0, self._home)
-        self._select(ground_options(self.ctx, alternate, "No alternate ground"), "Alternate ground...", 1,
-                     self._alternate)
-        self._select(
-            [discord.SelectOption(label=f"Crowd draw: {d}" + {1: " (smallest)", 5: " (biggest)"}.get(d, ""),
-                                  value=str(d), default=d == draw) for d in CROWD_DRAWS],
-            "Crowd draw...", 2, self._draw,
-        )
-        self._select(
-            [discord.SelectOption(label=f"v teams rated {d}", value=str(d), default=d in opponents)
-             for d in CROWD_DRAWS],
-            "Alternate-ground opponents..." if alternate else "Alternate-ground opponents - set an alternate first",
-            3, self._opponents, disabled=alternate is None, min_values=1, max_values=len(CROWD_DRAWS),
-        )
-        games_btn = discord.ui.Button(label=f"Alternate-ground games: {alternate_games}...",
-                                      style=discord.ButtonStyle.primary, row=4, disabled=alternate is None)
-        games_btn.callback = self._games
-        self.add_item(games_btn)
-        back_btn = discord.ui.Button(label="← Back to Stadium Settings", style=discord.ButtonStyle.secondary, row=4)
-        back_btn.callback = self._back
-        self.add_item(back_btn)
-
-    def _select(self, options, placeholder, row, callback, **kwargs):
-        select = discord.ui.Select(placeholder=placeholder, options=options, row=row, **kwargs)
-        select.callback = lambda interaction, select=select: callback(interaction, select.values)
-        self.add_item(select)
-
-    def embed(self, note=None):
-        ctx = self.ctx
-        home, alternate, draw, alternate_games, opponents = ctx.team_setup(self.team_id)
-        lines = [
-            f"Home ground: **{ctx.ground_name(home) or 'none'}**",
-            f"Alternate ground: **{ctx.ground_name(alternate) or 'none'}**",
-            f"Crowd draw: **{draw}** (1 smallest - 5 biggest)",
-        ]
-        if alternate is not None:
-            lines.append(f"Alternate-ground games: **{alternate_games}** a season, against teams rated "
-                         f"**{draws_text(opponents)}**")
-        lines.append(
-            "\nWith an alternate ground, this team's blockbusters (both teams rated "
-            f"{ctx.blockbuster_draw}+) go to the bigger of its two grounds. Changes save as soon as you "
-            "pick them."
-        )
-        if not ctx.grounds:
-            lines.append("\n:exclamation: There are no grounds yet - add some in Stadium Settings first.")
-        embed = discord.Embed(
-            title=f"🏟️ {ctx.team_display(self.team_id)} {ctx.names.get(self.team_id, '?')}",
-            description="\n".join(lines) + (f"\n\n{note}" if note else ""),
-            color=discord.Color.blurple(),
-        )
-        return embed
-
-    async def save(self, interaction, column, value, note="✅ Saved."):
-        async with aiosqlite.connect(DB_PATH) as db:
-            await db.execute("INSERT OR IGNORE INTO team_grounds (team_id) VALUES (?)", (self.team_id,))
-            await db.execute(f"UPDATE team_grounds SET {column} = ? WHERE team_id = ?", (value, self.team_id))
-            await db.commit()
-            self.menu.ctx = await load_context(db, self.ctx.season_id, self.menu.bot)
-        view = TeamGroundsView(self.menu, self.team_id)
-        await interaction.response.edit_message(embed=view.embed(note), view=view)
-
-    async def _home(self, interaction, values):
-        ground_id = picked_ground(values[0])
-        if ground_id is not None and ground_id == self.ctx.team_setup(self.team_id)[1]:
-            await interaction.response.edit_message(
-                embed=self.embed(":exclamation: That's already its alternate ground. Not saved."), view=self)
-            return
-        await self.save(interaction, "home_ground_id", ground_id)
-
-    async def _alternate(self, interaction, values):
-        ground_id = picked_ground(values[0])
-        if ground_id is not None and ground_id == self.ctx.team_setup(self.team_id)[0]:
-            await interaction.response.edit_message(
-                embed=self.embed(":exclamation: That's already its home ground. Not saved."), view=self)
-            return
-        await self.save(interaction, "alternate_ground_id", ground_id)
-
-    async def _draw(self, interaction, values):
-        await self.save(interaction, "crowd_draw", int(values[0]))
-
-    async def _opponents(self, interaction, values):
-        await self.save(interaction, "alternate_opponents", ",".join(sorted(values)))
-
-    async def _games(self, interaction):
-        current = self.ctx.team_setup(self.team_id)[3]
-        await interaction.response.send_modal(NumberModal(
-            "Alternate-Ground Games", "Home games a season at the alternate ground", current, self._save_games,
-        ))
-
-    async def _save_games(self, interaction, number):
-        await self.save(interaction, "alternate_games", number)
-
-    async def _back(self, interaction):
-        await StadiumSettingsView(self.menu).redraw(interaction)
-
-
-class NumberModal(discord.ui.Modal):
-    """A one-box whole-number prompt (0-99); hands it to on_submit(interaction, number)."""
-
-    def __init__(self, title, label, default, on_submit):
-        super().__init__(title=title)
-        self.number = discord.ui.TextInput(label=label, default=str(default), max_length=2)
-        self.add_item(self.number)
-        self._on_submit = on_submit
-
-    async def on_submit(self, interaction):
-        text = self.number.value.strip()
-        if not text.isdigit():
-            await interaction.response.send_message(f"❌ \"{text}\" isn't a whole number.", ephemeral=True)
-            return
-        await self._on_submit(interaction, int(text))
-
-
-class LeagueSettingsView(discord.ui.View):
-    """Grand Final ground, blockbuster rating, and each state's finals ground."""
-
-    def __init__(self, menu, state=None):
-        super().__init__(timeout=MENU_TIMEOUT_SECONDS)
-        self.menu = menu
-        self.ctx = menu.ctx
-        states = sorted({state for _, _, _, state in self.ctx.grounds if state})
-        self.state = state if state in states else None
-
-        gf = discord.ui.Select(placeholder="Grand Final ground...", row=0,
-                               options=ground_options(self.ctx, self.ctx.grand_final_ground, "Grand Final: no set ground"))
-        gf.callback = self._grand_final
-        self.add_item(gf)
-
-        blockbuster_options = [
-            discord.SelectOption(label=f"Blockbusters: both teams rated {d}+", value=str(d),
-                                 default=d == self.ctx.blockbuster_draw)
-            for d in reversed(CROWD_DRAWS)
-        ]
-        blockbuster_options.append(discord.SelectOption(label="No blockbusters", value=str(NO_BLOCKBUSTERS),
-                                                        default=self.ctx.blockbuster_draw >= NO_BLOCKBUSTERS))
-        blockbuster = discord.ui.Select(placeholder="Blockbusters...", row=1, options=blockbuster_options)
-        blockbuster.callback = self._blockbuster
-        self.add_item(blockbuster)
-
-        if states:
-            state_select = discord.ui.Select(
-                placeholder="Set a state's finals ground...", row=2,
-                options=[
-                    discord.SelectOption(
-                        label=f"{s} finals: {self.ctx.ground_name(self.ctx.state_finals.get(s)) or 'host’s home ground'}"[:100],
-                        value=s, default=s == self.state)
-                    for s in states[:25]
-                ],
-            )
-            state_select.callback = self._pick_state
-            self.add_item(state_select)
-        if self.state:
-            finals = discord.ui.Select(
-                placeholder=f"{self.state} finals ground...", row=3,
-                options=ground_options(self.ctx, self.ctx.state_finals.get(self.state),
-                                       f"{self.state} finals: host's home ground"),
-            )
-            finals.callback = self._finals_ground
-            self.add_item(finals)
-
-        back_btn = discord.ui.Button(label="← Back to Stadium Settings", style=discord.ButtonStyle.secondary, row=4)
-        back_btn.callback = self._back
-        self.add_item(back_btn)
-
-    def embed(self, note=None):
-        ctx = self.ctx
-        lines = [
-            f"**Grand Final:** {ctx.ground_name(ctx.grand_final_ground) or 'no set ground'}",
-            "**Blockbusters:** " + ("off" if ctx.blockbuster_draw >= NO_BLOCKBUSTERS
-                                    else f"both teams rated {ctx.blockbuster_draw}+ - played at the bigger "
-                                         "of the home team's grounds"),
-            "**Finals:** a final is played at its host's state finals ground if that state has one, "
-            "otherwise at the host's home ground. A team's state is its home ground's state.",
-        ]
-        lines += [f"• {state}: {ctx.ground_name(g)}" for state, g in sorted(ctx.state_finals.items())]
-        if not any(state for _, _, _, state in ctx.grounds):
-            lines.append("\nGive grounds a state (Edit a ground) to set state finals grounds.")
-        return discord.Embed(
-            title="🏟️ League Settings",
-            description="\n".join(lines) + (f"\n\n{note}" if note else ""),
-            color=discord.Color.blurple(),
-        )
-
-    async def redraw(self, interaction, note=None):
-        async with aiosqlite.connect(DB_PATH) as db:
-            self.menu.ctx = await load_context(db, self.ctx.season_id, self.menu.bot)
-        view = LeagueSettingsView(self.menu, self.state)
-        await interaction.response.edit_message(embed=view.embed(note), view=view)
-
-    async def _save_setting(self, interaction, key, value):
-        async with aiosqlite.connect(DB_PATH) as db:
-            await set_setting(db, key, value)
-            await db.commit()
-        await self.redraw(interaction, "✅ Saved.")
-
-    async def _grand_final(self, interaction):
-        await self._save_setting(interaction, "grand_final_ground_id", picked_ground(interaction.data["values"][0]))
-
-    async def _blockbuster(self, interaction):
-        await self._save_setting(interaction, "blockbuster_draw", int(interaction.data["values"][0]))
-
-    async def _pick_state(self, interaction):
-        self.state = interaction.data["values"][0]
-        await self.redraw(interaction)
-
-    async def _finals_ground(self, interaction):
-        ground_id = picked_ground(interaction.data["values"][0])
-        async with aiosqlite.connect(DB_PATH) as db:
-            if ground_id is None:
-                await db.execute("DELETE FROM state_finals_grounds WHERE state = ?", (self.state,))
-            else:
-                await db.execute(
-                    "INSERT INTO state_finals_grounds (state, ground_id) VALUES (?, ?) "
-                    "ON CONFLICT(state) DO UPDATE SET ground_id = excluded.ground_id",
-                    (self.state, ground_id),
-                )
-            await db.commit()
-        await self.redraw(interaction, "✅ Saved.")
-
-    async def _back(self, interaction):
-        await StadiumSettingsView(self.menu).redraw(interaction)
-
-
 class MarqueeGroundView(discord.ui.View):
-    """Pins the marquee game being edited to a ground, or unpins it."""
+    """Pins a marquee game to a ground, or unpins it - the one being edited
+    (saved straight away), or the one being added (kept until it's added)."""
 
     def __init__(self, marquees_view):
         super().__init__(timeout=MENU_TIMEOUT_SECONDS)
         self.marquees_view = marquees_view
         self.ctx = marquees_view.ctx
         self.marquee_id = marquees_view.editing
+        current = (self.ctx.marquee_grounds.get(self.marquee_id) if self.marquee_id is not None
+                   else marquees_view.ground)
         select = discord.ui.Select(
             placeholder="Ground...",
-            options=ground_options(self.ctx, self.ctx.marquee_grounds.get(self.marquee_id), "Home team's usual ground"),
+            options=ground_options(self.ctx, current, "Home team's usual ground"),
         )
         select.callback = self._picked
         self.add_item(select)
-        back_btn = discord.ui.Button(label="← Back to Edit Marquee Game", style=discord.ButtonStyle.secondary, row=1)
+        back_btn = discord.ui.Button(
+            label="← Back to Edit Marquee Game" if self.marquee_id is not None else "← Back to Marquee Games",
+            style=discord.ButtonStyle.secondary, row=1)
         back_btn.callback = self._back
         self.add_item(back_btn)
 
     def embed(self, note=None):
-        row = self.marquees_view.editing_row()
+        mv = self.marquees_view
+        if self.marquee_id is not None:
+            game = describe_marquee(self.ctx, mv.editing_row())
+        elif mv.home and mv.away:
+            game = f"New marquee game: {self.ctx.game_display(mv.home, mv.away)}"
+        else:
+            game = "New marquee game"
         return discord.Embed(
             title="Marquee Game Ground",
             description=(
-                f"{describe_marquee(self.ctx, row)}\n\nPin it to a ground, e.g. an Anzac Day game at the MCG. "
+                f"{game}\n\nPin it to a ground, e.g. an Anzac Day game at the MCG. "
                 "A pinned game is never moved to sort out a clash. Leave it on **Home team's usual ground** "
                 "to treat it like any other home game." + (f"\n\n{note}" if note else "")
             ),
@@ -1643,6 +1606,11 @@ class MarqueeGroundView(discord.ui.View):
 
     async def _picked(self, interaction):
         ground_id = picked_ground(interaction.data["values"][0])
+        if self.marquee_id is None:
+            # Adding: remember it - it's checked and saved with the game.
+            self.marquees_view.ground = ground_id
+            await self.marquees_view.redraw(interaction)
+            return
         _, round_number, _, _, timeslot, _ = self.marquees_view.editing_row()
         problem = marquee_ground_problem(self.ctx, self.marquee_id, ground_id, round_number, timeslot)
         if problem:

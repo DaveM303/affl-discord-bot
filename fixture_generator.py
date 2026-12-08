@@ -1360,8 +1360,8 @@ def generate_fixture(team_ids, rounds, marquees=None, guaranteed_doubleups=None,
     if accept is not None and rejected is not None:
         raise FixtureGenerationError(
             f"Could not build a fixture that fits every ground after {MAX_GENERATION_ATTEMPTS} attempts "
-            f"({rejected}) - too many teams sharing a ground are at home in the same rounds. Give some of "
-            "them an alternate ground, or check each team's home ground in Stadium Settings."
+            f"({rejected}) - check the ground rules in fixture_rules.py and each team's home ground in "
+            "Stadium Settings."
         )
     if doubleup_count > RELIABLE_DOUBLEUPS_PER_TEAM:
         max_reliable = base_rounds_needed + RELIABLE_DOUBLEUPS_PER_TEAM
@@ -1568,24 +1568,30 @@ def assign_timeslots(fixture, ladder_order=None, marquee_slots=None, rng=None, t
 # Grounds
 # ---------------------------------------------------------------------------
 
-class TeamGrounds:
-    """One team's ground setup for assign_grounds. Grounds are opaque ids -
+class GroundRules:
+    """The league's ground rules for assign_grounds, as ids - built from
+    fixture_rules.py by fixture_commands. Grounds and teams are opaque ids;
     the generator only compares them.
 
-    home: its home ground (None - no ground set up, so its home games get
-        no ground and are never checked for clashes).
-    alternate: an optional second home ground.
-    draw: crowd draw, 1 (smallest club) to 5 (biggest).
-    alternate_games: how many home games a season to play at the alternate.
-    alternate_opponents: the opponent crowd draws those games can be
-        against - e.g. {4, 5} for big games only."""
+    home: {team: home ground}. A team missing from it gets no ground for
+        its home games (and they're never checked for clashes).
+    matchups: [(home teams, away teams, ground)] - a game whose home team
+        is in the first group and away team in the second is played there.
+    capped: [(team, ground, opponents in priority order, max_games)] - the
+        team's home games against those opponents, in that order, go to
+        the ground until it has max_games home games there.
+    quotas: [(team, ground, games, allowed opponents)] - the team plays at
+        least `games` home games at the ground; any still needed are moved
+        there from its home ground, against allowed opponents only.
+    away_minimums: [(teams, ground, games)] - each team plays at least
+        `games` away games at the ground, or the fixture is rejected."""
 
-    def __init__(self, home, alternate=None, draw=3, alternate_games=0, alternate_opponents=(1, 2, 3, 4, 5)):
-        self.home = home
-        self.alternate = alternate if alternate != home else None
-        self.draw = draw
-        self.alternate_games = alternate_games if self.alternate is not None else 0
-        self.alternate_opponents = frozenset(alternate_opponents)
+    def __init__(self, home=None, matchups=(), capped=(), quotas=(), away_minimums=()):
+        self.home = dict(home or {})
+        self.matchups = [(frozenset(h), frozenset(a), g) for h, a, g in matchups]
+        self.capped = [(team, ground, list(opponents), max_games) for team, ground, opponents, max_games in capped]
+        self.quotas = [(team, ground, games, frozenset(allowed)) for team, ground, games, allowed in quotas]
+        self.away_minimums = [(frozenset(teams), ground, games) for teams, ground, games in away_minimums]
 
 
 # Never swapped into or out of when resolving a ground clash: prime time
@@ -1607,30 +1613,27 @@ def _same_day(slot_a, slot_b):
     return slot_a.split()[0] == slot_b.split()[0]
 
 
-def assign_grounds(rows, team_grounds, capacity=None, blockbuster_draw=5, pinned_grounds=None,
-                   pinned_slots=None, home_ground_pairs=None, rng=None):
+def assign_grounds(rows, rules, pinned_grounds=None, pinned_slots=None, home_ground_pairs=None, rng=None):
     """Gives every game of a timeslotted fixture a ground. Returns rows of
     (round_number, home_id, away_id, timeslot, ground), each round still
     in play order - resolving a clash can swap two games' timeslots.
 
     rows: assign_timeslots' output.
-    team_grounds: {team_id: TeamGrounds}. A team missing from it, or with
-        no home ground, gets no ground for its home games.
-    capacity: {ground: seats} - decides a blockbuster's ground.
-    blockbuster_draw: two teams both rated at least this make a
-        blockbuster, played at the bigger of the home team's grounds.
+    rules: a GroundRules.
     pinned_grounds: {(round_number, home_id, away_id): ground} - marquee
         games with a set ground.
     pinned_slots: games whose timeslot is pinned (never swapped).
     home_ground_pairs: pairs of teams (forced double-ups) whose games are
-        always at the home team's home ground - never a blockbuster or
-        quota game.
+        always at the home team's home ground.
 
-    Every game is at its home team's home ground, except pinned grounds,
-    blockbusters (the bigger of the home team's grounds), and alternate-
-    ground quota games (TeamGrounds.alternate_games home games, against
-    opponents of an allowed crowd draw, picked at random - not counting
-    blockbusters played there). A game's ground never changes after that.
+    Applied in this order, an earlier step always winning (see
+    fixture_rules.py for the league's rules in words): pinned grounds,
+    forced double-ups, matchup grounds, capped matchups, then every other
+    game at its home team's home ground - and then quotas move games off
+    home grounds to make up any shortfall. Quotas that bring teams to an
+    away-minimum ground go first, and every quota prefers opponents that
+    still need a visit there (and avoids taking one away from a team that
+    needs it), so the away minimums are usually met first time.
 
     Two games at one ground on the same day are fine as an afternoon game
     and a night game. Any other pair overlaps, and one of them swaps
@@ -1638,58 +1641,91 @@ def assign_grounds(rows, team_grounds, capacity=None, blockbuster_draw=5, pinned
     Thursday or Friday night (CLASH_SWAP_EXCLUDED_SLOTS) or a pinned
     timeslot.
 
-    Raises FixtureRejected if a round can't be resolved - too many
-    overlapping games at one ground for any swap to fix - so it can be
-    generate_fixture's `accept` check, which then tries another fixture."""
+    Raises FixtureRejected if a round can't be resolved (too many
+    overlapping games at one ground for any swap to fix) or a team misses
+    an away minimum - so it can be generate_fixture's `accept` check,
+    which then tries another fixture."""
     if rng is None:
         rng = random.Random()
-    capacity = capacity or {}
     pinned_grounds = pinned_grounds or {}
     pinned_slots = set(pinned_slots or ())
     home_ground_pairs = {frozenset(pair) for pair in home_ground_pairs or ()}
 
-    def setup(team):
-        grounds = team_grounds.get(team)
-        return grounds if grounds is not None and grounds.home is not None else None
-
-    def draw(team):
-        grounds = team_grounds.get(team)
-        return grounds.draw if grounds is not None else 0
-
     games = [tuple(row[:3]) for row in rows]
     slot = {tuple(row[:3]): row[3] for row in rows}
     ground = {}
-    protected = set()
-    blockbusters = set()
+    protected = set()  # games whose ground a later rule may not change
     for game in games:
         _, home, away = game
-        grounds = setup(home)
+        home_ground = rules.home.get(home)
+        matchup = next((g for homes, aways, g in rules.matchups if home in homes and away in aways), None)
         if game in pinned_grounds:
             ground[game] = pinned_grounds[game]
             protected.add(game)
-        elif grounds is None:
+        elif home_ground is None:
             ground[game] = None
+            protected.add(game)
         elif frozenset((home, away)) in home_ground_pairs:
-            ground[game] = grounds.home
+            ground[game] = home_ground
             protected.add(game)
-        elif grounds.alternate is not None and min(draw(home), draw(away)) >= blockbuster_draw:
-            ground[game] = max((grounds.home, grounds.alternate), key=lambda g: capacity.get(g) or 0)
+        elif matchup is not None:
+            ground[game] = matchup
             protected.add(game)
-            blockbusters.add(game)
         else:
-            ground[game] = grounds.home
+            ground[game] = home_ground
 
-    for team, grounds in team_grounds.items():
-        if setup(team) is None or not grounds.alternate_games:
+    def home_games_at(team, at):
+        return sum(1 for game in games if game[1] == team and ground[game] == at)
+
+    for team, at, opponents, max_games in rules.capped:
+        count = home_games_at(team, at)
+        for opponent in opponents:
+            for game in games:
+                if count >= max_games:
+                    break
+                if (game[1] == team and game[2] == opponent and game not in protected
+                        and ground[game] == rules.home.get(team)):
+                    ground[game] = at
+                    protected.add(game)
+                    count += 1
+
+    def visits(team, at):
+        return sum(1 for game in games if game[2] == team and ground[game] == at)
+
+    def minimum(team, at):
+        return max((games_needed for teams, g, games_needed in rules.away_minimums
+                    if g == at and team in teams), default=0)
+
+    away_grounds = {g for _, g, _ in rules.away_minimums}
+    for team, at, wanted, allowed in sorted(rules.quotas, key=lambda q: q[1] not in away_grounds):
+        home_ground = rules.home.get(team)
+        if home_ground is None or home_ground == at:
             continue
-        already = sum(1 for game in games
-                      if game[1] == team and ground[game] == grounds.alternate and game not in blockbusters)
+        missing = wanted - home_games_at(team, at)
+        if missing <= 0:
+            continue
+
+        def round_load(round_number, at_ground):
+            return sum(1 for g in games if g[0] == round_number and ground[g] == at_ground)
+
+        def order(game):
+            opponent = game[2]
+            # Avoid taking an opponent's needed visit to the home ground
+            # away; then prefer rounds where the ground it's moving to is
+            # quiet and the one it's leaving is busy (fewer clashes for the
+            # timeslot swaps to fix, so far fewer rejected fixtures); then
+            # an opponent that still needs a visit here.
+            breaks = visits(opponent, home_ground) <= minimum(opponent, home_ground) and minimum(opponent, home_ground)
+            helps = visits(opponent, at) < minimum(opponent, at)
+            crowding = round_load(game[0], at) - round_load(game[0], home_ground)
+            return bool(breaks), crowding, not helps, rng.random()
+
         candidates = [game for game in games
-                      if game[1] == team and game not in protected and ground[game] == grounds.home
-                      and draw(game[2]) in grounds.alternate_opponents]
-        wanted = max(grounds.alternate_games - already, 0)
-        for game in rng.sample(candidates, min(wanted, len(candidates))):
-            ground[game] = grounds.alternate
+                      if game[1] == team and game not in protected and ground[game] == home_ground
+                      and game[2] in allowed]
+        for game in sorted(candidates, key=order)[:missing]:
+            ground[game] = at
+            protected.add(game)
 
     by_round = {}
     for game in games:
@@ -1708,6 +1744,11 @@ def assign_grounds(rows, team_grounds, capacity=None, blockbuster_draw=5, pinned
                 raise FixtureRejected(
                     f"Round {round_number} has more games at one ground than its timeslots can fit."
                 )
+
+    for teams, at, games_needed in rules.away_minimums:
+        for team in teams:
+            if visits(team, at) < games_needed:
+                raise FixtureRejected(f"A team plays fewer than {games_needed} away games at a required ground.")
 
     result = []
     for round_number in sorted(by_round):
@@ -1767,7 +1808,8 @@ FINALS_TIMESLOTS = {
 
 def finals_timeslots(matches, draw, rng=None):
     """Timeslots for one finals week. matches: [(slot_code, home_id,
-    away_id)]; draw: {team_id: crowd draw 1-5} (missing teams count as 3).
+    away_id)]; draw: {team_id: how big a crowd it draws} (see
+    fixture_rules.crowd_draw; missing teams count as 2).
     A game's draw is its two teams' combined; ties are broken randomly.
     Returns [(slot_code, home_id, away_id, timeslot)] in play order.
 
@@ -1781,7 +1823,7 @@ def finals_timeslots(matches, draw, rng=None):
     noise = {match: rng.random() for match in matches}
 
     def size(match):
-        return draw.get(match[1], 3) + draw.get(match[2], 3), noise[match]
+        return draw.get(match[1], 2) + draw.get(match[2], 2), noise[match]
 
     by_size = sorted(matches, key=size, reverse=True)
     if any(code.startswith(("QF", "EF")) for code, _, _ in matches):

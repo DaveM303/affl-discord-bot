@@ -294,6 +294,51 @@ def add_page_buttons(view, page, total_pages, on_page, row=None,
     view.add_item(arrow(next_label, page + 1, page >= total_pages - 1))
 
 
+# Player stat tables (the scratch match full-stats post, the Match Centre's
+# match stats): each player's stats on their own line as padded inline code
+# spans, under a row of headers. Every span in a column is the same width,
+# so the numbers line up row to row on every client. (header, stat key,
+# width); a key of None is goals.behinds in the AFL scoreboard style.
+STAT_TABLE_COLUMNS = [
+    ("AF", "fantasy_points", 3),
+    ("G.B", None, 4),
+    ("D", "disposals", 2),
+    ("M", "marks", 2),
+    ("T", "tackles", 2),
+    ("S", "spoils", 2),
+    ("HO", "hitouts", 2),
+    ("CL", "clearances", 2),
+    ("SI", "score_involvements", 2),
+    ("R50", "rebound_50s", 3),
+    ("IM", "intercept_marks", 2),
+]
+STAT_TABLE_LEGEND = ("AF fantasy points · G.B goals.behinds · D disposals · M marks · T tackles · S spoils · "
+                     "HO hitouts · CL clearances · SI score involvements · R50 rebound 50s · IM intercept marks")
+# Discord stops drawing an embed description after about 200 pieces of
+# formatting (code spans and bold combined - tested on the test server),
+# however far under the character limit it is. A stat table row is 11 code
+# spans, so keep an embed to about 12-14 players.
+
+
+def code_cells(values):
+    """Each value as its own inline code span, one space apart."""
+    return " ".join(f"`{value}`" for value in values)
+
+
+def stat_table_header():
+    """The headers row of a stat table."""
+    return code_cells([f"{header:>{width}}" for header, _, width in STAT_TABLE_COLUMNS])
+
+
+def stat_table_row(get):
+    """One player's stats row; get(key) returns a stat's value."""
+    cells = []
+    for _, key, width in STAT_TABLE_COLUMNS:
+        value = f"{get('goals')}.{get('behinds')}" if key is None else str(get(key))
+        cells.append(f"{value:>{width}}")
+    return code_cells(cells)
+
+
 def add_share_button(view, get_embed=None, row=None, get_file=None):
     """Adds the standard "📢 Share" button to an ephemeral menu: posts a copy
     of the embed currently on screen as a public message in the same
@@ -363,17 +408,21 @@ def share_view(embed=None, timeout=900, get_file=None):
     return view
 
 
-async def fetch_stat_seasons(db, player_id=None):
+async def fetch_stat_seasons(db, player_id=None, include_future=False):
     """Seasons with stats to look back on, for a season dropdown (see
     add_season_select): started (active, offseason or completed) and with
-    at least one fixture, newest first. With player_id, only the seasons
-    that player played a game in. Rows are (season_id, season_number)."""
+    at least one fixture, newest first. include_future: also upcoming
+    seasons that already have a fixture (the Match Centre shows those).
+    With player_id, only the seasons that player played a game in. Rows are
+    (season_id, season_number)."""
     if player_id is None:
+        statuses = "('active', 'offseason', 'completed', 'future')" if include_future else \
+            "('active', 'offseason', 'completed')"
         cursor = await db.execute(
-            """SELECT s.season_id, s.season_number FROM seasons s
-               WHERE s.status IN ('active', 'offseason', 'completed')
-                 AND EXISTS (SELECT 1 FROM matches m WHERE m.season_id = s.season_id)
-               ORDER BY s.season_number DESC"""
+            f"""SELECT s.season_id, s.season_number FROM seasons s
+                WHERE s.status IN {statuses}
+                  AND EXISTS (SELECT 1 FROM matches m WHERE m.season_id = s.season_id)
+                ORDER BY s.season_number DESC"""
         )
     else:
         cursor = await db.execute(
@@ -510,8 +559,8 @@ async def get_games_played(db, player_id, season_number=None):
 
 
 async def ensure_fixture_schema(db):
-    """Creates or upgrades everything /generatefixture stores - shared by
-    bot.py's init_db and /migratedb so the two can't drift apart.
+    """Creates or upgrades everything /generatefixture stores - run by
+    bot.py's init_db at every startup.
 
     - matches.timeslot: e.g. "Thursday night". /generatefixture saves each
       round in play order, so everything listing matches by match_id
@@ -530,16 +579,10 @@ async def ensure_fixture_schema(db):
       teams hosts it (home_team_id/away_team_id are then just the pair).
     - matches.ground: the ground's name, fixed when the fixture is saved
       (or the final is created). NULL when no grounds are set up.
-    - grounds: name, capacity (picks a blockbuster's ground) and an
-      optional state, e.g. "VIC".
-    - team_grounds: each team's home ground, optional alternate ground,
-      crowd draw (1-5), and how many home games a season to play at the
-      alternate ground, against opponents of which crowd draws ("1,2,3,4,5").
-    - state_finals_grounds: a state's finals ground - finals hosted by a
-      team from that state are played there. States without one use the
-      host's home ground.
-    - settings 'grand_final_ground_id' and 'blockbuster_draw' (see
-      commands.fixture_commands)."""
+    - grounds: name, abbreviation, capacity and an optional state, e.g. "VIC".
+    - team_grounds and state_finals_grounds, and the 'grand_final_ground_id'
+      setting: from before home and finals grounds moved into
+      fixture_rules.py - created for older databases' sake, no longer used."""
     cursor = await db.execute("PRAGMA table_info(matches)")
     match_columns = [column[1] for column in await cursor.fetchall()]
     if 'timeslot' not in match_columns:
@@ -576,9 +619,15 @@ async def ensure_fixture_schema(db):
             ground_id INTEGER PRIMARY KEY AUTOINCREMENT,
             name TEXT NOT NULL UNIQUE,
             capacity INTEGER,
-            state TEXT
+            state TEXT,
+            abbreviation TEXT
         )
     ''')
+    # A ground's short name for fixture lists (e.g. "MCG", "Marvel") - see
+    # Stadium Settings. Lists show the full name when it has none.
+    cursor = await db.execute("PRAGMA table_info(grounds)")
+    if 'abbreviation' not in [column[1] for column in await cursor.fetchall()]:
+        await db.execute("ALTER TABLE grounds ADD COLUMN abbreviation TEXT")
     await db.execute('''
         CREATE TABLE IF NOT EXISTS team_grounds (
             team_id INTEGER PRIMARY KEY,
@@ -609,8 +658,8 @@ DEFAULT_OFFSEASON_WEEKS = 23
 
 
 async def ensure_season_schema(db):
-    """Adds seasons.offseason_weeks - shared by bot.py's init_db and
-    /migratedb. Set by /endseason on the season that's ending: how many
+    """Adds seasons.offseason_weeks - run by bot.py's init_db at every
+    startup. Set by /endseason on the season that's ending: how many
     weeks the offseason that follows it lasts. /startseason uses it to carry
     injuries into the new season, and the offseason injury lists use it to
     show the round of next season each player is back for. NULL (seasons
@@ -621,7 +670,7 @@ async def ensure_season_schema(db):
 
 
 async def ensure_draft_pick_schema(db):
-    """Adds draft_picks.pick_type - shared by bot.py's init_db and /migratedb.
+    """Adds draft_picks.pick_type - run by bot.py's init_db at every startup.
 
     pick_type says what a pick IS, so nothing has to work it out from the
     pick_origin text (which admins can edit in /editdraft, and which went
@@ -709,30 +758,27 @@ def pick_origin_label(pick_type, pick_origin, round_number, original_team):
 
 
 async def finals_ground_name(db, home_team_id, grand_final=False):
-    """Where a final is played, as a ground name - or None if grounds
-    aren't set up for it. The Grand Final is at the 'grand_final_ground_id'
-    setting's ground. Any other final is at the host's state finals ground
-    (state_finals_grounds, by its home ground's state) if that state has
-    one, else at the host's home ground."""
+    """Where a final is played, as a ground name (as Stadium Settings
+    spells it) - or None if there's no ground for it. All from
+    fixture_rules.py: the Grand Final at GRAND_FINAL_GROUND; any other
+    final at the host's state finals ground (STATE_FINALS_GROUNDS, by its
+    home ground's state) if that state has one, else at its home ground."""
+    import fixture_rules
+    cursor = await db.execute("SELECT name, state FROM grounds")
+    grounds = {name.lower(): (name, state) for name, state in await cursor.fetchall()}
+
+    def known(name):
+        return grounds[name.lower()][0] if name and name.lower() in grounds else None
+
     if grand_final:
-        cursor = await db.execute(
-            """SELECT g.name FROM settings s JOIN grounds g ON g.ground_id = CAST(s.setting_value AS INTEGER)
-               WHERE s.setting_key = 'grand_final_ground_id'"""
-        )
-        row = await cursor.fetchone()
-        return row[0] if row else None
-    cursor = await db.execute(
-        """SELECT home.name, finals.name FROM team_grounds tg
-           JOIN grounds home ON home.ground_id = tg.home_ground_id
-           LEFT JOIN state_finals_grounds sf ON sf.state = home.state
-           LEFT JOIN grounds finals ON finals.ground_id = sf.ground_id
-           WHERE tg.team_id = ?""",
-        (home_team_id,)
-    )
+        return known(fixture_rules.GRAND_FINAL_GROUND)
+    cursor = await db.execute("SELECT team_name FROM teams WHERE team_id = ?", (home_team_id,))
     row = await cursor.fetchone()
-    if row is None:
+    home = known(fixture_rules.home_ground(row[0])) if row else None
+    if home is None:
         return None
-    return row[1] or row[0]
+    state = grounds[home.lower()][1]
+    return known(fixture_rules.STATE_FINALS_GROUNDS.get(state)) or home
 
 
 _FIXTURE_MARQUEES_TABLE = '''

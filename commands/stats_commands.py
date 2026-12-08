@@ -3,6 +3,7 @@ from discord.ext import commands
 from discord import app_commands
 import aiosqlite
 from config import DB_PATH
+from match_sim import fantasy_points_sql
 from utils import (get_team_emoji_str, build_team_options, fetch_teams_for_dropdown, add_page_buttons,
                    fetch_stat_seasons, add_season_select, add_share_button)
 
@@ -12,8 +13,11 @@ from utils import (get_team_emoji_str, build_team_options, fetch_teams_for_dropd
 # tooling and post_season_summaries' B&F top 10 - a season leaderboard
 # sorted by raw vote count would be redundant with those).
 STAT_LABELS = {
+    "fantasy_points": "Fantasy Points",
     "disposals": "Disposals", "goals": "Goals",
     "marks": "Marks", "tackles": "Tackles", "spoils": "Spoils", "hitouts": "Hitouts",
+    "clearances": "Clearances", "score_involvements": "Score Involvements",
+    "rebound_50s": "Rebound 50s", "intercept_marks": "Intercept Marks",
 }
 LEADERBOARD_PLAYERS_PER_PAGE = 15
 
@@ -68,10 +72,11 @@ async def _fetch_season_stat_totals(db, season_id, team_id=None):
     query, so a since-traded player's earlier-season stats stay with the
     team they were earned for. Averages are derived from these totals at
     render time (total / games) rather than a separate query."""
-    query = """SELECT pms.player_id, p.name, p.overall_rating, pms.team_id, t.team_name, t.emoji_id,
+    query = f"""SELECT pms.player_id, p.name, p.overall_rating, pms.team_id, t.team_name, t.emoji_id,
                       SUM(pms.disposals), SUM(pms.goals), SUM(pms.behinds),
                       SUM(pms.marks), SUM(pms.tackles), SUM(pms.spoils), SUM(pms.hitouts),
-                      COUNT(*)
+                      SUM(pms.clearances), SUM(pms.score_involvements), SUM(pms.rebound_50s),
+                      SUM(pms.intercept_marks), SUM({fantasy_points_sql("pms.")}), COUNT(*)
                FROM player_match_stats pms
                JOIN matches m ON pms.match_id = m.match_id
                JOIN players p ON pms.player_id = p.player_id
@@ -87,12 +92,17 @@ async def _fetch_season_stat_totals(db, season_id, team_id=None):
     rows = await cursor.fetchall()
 
     totals = []
-    for player_id, name, overall_rating, row_team_id, team_name, emoji_id, disposals, goals, behinds, marks, tackles, spoils, hitouts, games in rows:
+    for (player_id, name, overall_rating, row_team_id, team_name, emoji_id, disposals, goals, behinds, marks, tackles,
+         spoils, hitouts, clearances, score_involvements, rebound_50s, intercept_marks, fantasy_points,
+         games) in rows:
         totals.append({
             "player_id": player_id, "name": name, "overall_rating": overall_rating, "team_id": row_team_id,
             "team_name": team_name, "emoji_id": emoji_id, "games": games,
             "disposals": disposals, "goals": goals, "behinds": behinds,
             "marks": marks, "tackles": tackles, "spoils": spoils, "hitouts": hitouts,
+            "clearances": clearances or 0, "score_involvements": score_involvements or 0,
+            "rebound_50s": rebound_50s or 0, "intercept_marks": intercept_marks or 0,
+            "fantasy_points": fantasy_points or 0,
         })
     return totals
 

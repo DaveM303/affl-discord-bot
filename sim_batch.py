@@ -21,6 +21,11 @@ Usage:
     py sim_batch.py "Geelong Cats" "Essendon" --tackles
     py sim_batch.py "Geelong Cats" "Essendon" --spoils
     py sim_batch.py "Geelong Cats" "Essendon" --hitouts
+    py sim_batch.py "Geelong Cats" "Essendon" --clearances
+    py sim_batch.py "Geelong Cats" "Essendon" --score-involvements
+    py sim_batch.py "Geelong Cats" "Essendon" --rebound-50s
+    py sim_batch.py "Geelong Cats" "Essendon" --intercept-marks
+    py sim_batch.py "Geelong Cats" "Essendon" --fantasy-points
     py sim_batch.py "Geelong Cats" "Essendon" --no-home-advantage
 """
 
@@ -40,6 +45,11 @@ STAT_BREAKDOWNS = [
     ("tackles", "tackles", "Tackles", "tackles", False),
     ("spoils", "spoils", "Spoils", "spoils", False),
     ("hitouts", "hitouts", "Hitouts", "hitouts", True),
+    ("clearances", "clearances", "Clearances", "clearances", True),
+    ("score_involvements", "score-involvements", "Score Involvements", "score involvements", False),
+    ("rebound_50s", "rebound-50s", "Rebound 50s", "rebound 50s", True),
+    ("intercept_marks", "intercept-marks", "Intercept Marks", "intercept marks", True),
+    ("fantasy_points", "fantasy-points", "Fantasy Points", "fantasy points", False),
 ]
 
 
@@ -181,7 +191,7 @@ def main():
 
     requested_breakdowns = {}
     for stat_name, flag_name, display_label, unit_label, skip_zero in STAT_BREAKDOWNS:
-        if getattr(args, flag_name):
+        if getattr(args, flag_name.replace("-", "_")):
             requested_breakdowns[stat_name] = skip_zero
 
     run_batch(args.team1, args.team2, args.sims, args.variance, args.seed, requested_breakdowns,

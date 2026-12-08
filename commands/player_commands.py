@@ -3,8 +3,10 @@ from discord.ext import commands
 from discord import app_commands
 import aiosqlite
 from config import DB_PATH
+from match_sim import fantasy_points_of, fantasy_points_sql
 from utils import (get_team_emoji_str, build_team_options, fetch_teams_for_dropdown, DEFAULT_OFFSEASON_WEEKS, add_page_buttons,
-                   fetch_stat_seasons, add_season_select, add_share_button, share_view)
+                   fetch_stat_seasons, add_season_select, add_share_button, share_view, stat_table_header,
+                   stat_table_row, STAT_TABLE_LEGEND)
 
 class PlayerCommands(commands.Cog):
     def __init__(self, bot):
@@ -397,6 +399,7 @@ class PlayerCommands(commands.Cog):
 
 # Stat columns in display order: (db column, short label, long label).
 PROFILE_STAT_COLUMNS = [
+    ('fantasy_points', 'Fantasy Points', 'Fantasy Points'),
     ('disposals', 'Disposals', 'Disposals'),
     ('goals', 'Goals', 'Goals'),
     ('behinds', 'Behinds', 'Behinds'),
@@ -404,6 +407,10 @@ PROFILE_STAT_COLUMNS = [
     ('tackles', 'Tackles', 'Tackles'),
     ('spoils', 'Spoils', 'Spoils'),
     ('hitouts', 'Hitouts', 'Hitouts'),
+    ('clearances', 'Clearances', 'Clearances'),
+    ('score_involvements', 'Score Involvements', 'Score Involvements'),
+    ('rebound_50s', 'Rebound 50s', 'Rebound 50s'),
+    ('intercept_marks', 'Intercept Marks', 'Intercept Marks'),
 ]
 
 
@@ -457,7 +464,9 @@ async def fetch_player_profile_data(db, player_id, season_id):
 
     # Season stats. games_played is the row count, not a stored column - a row
     # exists precisely when the player took the field in a simulated match.
-    stat_sums = ", ".join(f"COALESCE(SUM(pms.{col}), 0)" for col, _, _ in PROFILE_STAT_COLUMNS)
+    # Fantasy points aren't stored - each game's is worked out from its stats.
+    stat_sums = ", ".join(f"COALESCE(SUM({fantasy_points_sql('pms.') if col == 'fantasy_points' else 'pms.' + col}), 0)"
+                          for col, _, _ in PROFILE_STAT_COLUMNS)
     if season_id is not None:
         cursor = await db.execute(
             f"""SELECT COUNT(*), {stat_sums}
@@ -633,7 +642,9 @@ class PlayerProfileView(discord.ui.View):
 # Per-match stats ("game log") - every game a player played in a season, one line each
 # ---------------------------------------------------------------------------
 
-GAME_LOG_GAMES_PER_PAGE = 15
+# 12 games = ~155 code spans an embed, under Discord's ~200 formatting cap
+# (see utils.STAT_TABLE_COLUMNS).
+GAME_LOG_GAMES_PER_PAGE = 12
 # Finals slot codes (finals_bracket.slot_code) shortened for a game log line.
 FINALS_SHORT = {"WC": "WC", "QF": "QF", "EF": "EF", "SF": "SF", "PF": "PF", "GF": "GF"}
 
@@ -647,7 +658,8 @@ async def fetch_game_log(db, player_id, season_id):
         """SELECT m.match_id, m.round_number, s.regular_rounds, pms.team_id, m.home_team_id,
                   m.home_score, m.away_score, ht.team_name, ht.emoji_id, at.team_name, at.emoji_id,
                   fb.slot_code, pms.disposals, pms.goals, pms.behinds, pms.marks, pms.tackles,
-                  pms.spoils, pms.hitouts
+                  pms.spoils, pms.hitouts, pms.clearances, pms.score_involvements, pms.rebound_50s,
+                  pms.intercept_marks
            FROM player_match_stats pms
            JOIN matches m ON pms.match_id = m.match_id
            JOIN seasons s ON m.season_id = s.season_id
@@ -661,7 +673,8 @@ async def fetch_game_log(db, player_id, season_id):
     games = []
     for (match_id, round_number, regular_rounds, team_id, home_id, home_score, away_score,
          home_name, home_emoji, away_name, away_emoji, slot_code, disposals, goals, behinds,
-         marks, tackles, spoils, hitouts) in await cursor.fetchall():
+         marks, tackles, spoils, hitouts, clearances, score_involvements, rebound_50s,
+         intercept_marks) in await cursor.fetchall():
         at_home = team_id == home_id
         own, opp = (home_score, away_score) if at_home else (away_score, home_score)
         result = f"W by {own - opp}" if own > opp else f"L by {opp - own}" if own < opp else "Drew"
@@ -672,7 +685,10 @@ async def fetch_game_log(db, player_id, season_id):
             "opponent_emoji_id": away_emoji if at_home else home_emoji,
             "disposals": disposals, "goals": goals, "behinds": behinds, "marks": marks,
             "tackles": tackles, "spoils": spoils, "hitouts": hitouts,
+            "clearances": clearances or 0, "score_involvements": score_involvements or 0,
+            "rebound_50s": rebound_50s or 0, "intercept_marks": intercept_marks or 0,
         })
+        games[-1]["fantasy_points"] = fantasy_points_of(games[-1].get)
     return games
 
 
@@ -699,9 +715,10 @@ async def open_game_log(interaction, player_id, season_id, back_view=None, back_
 
 
 class GameLogView(discord.ui.View):
-    """A player's game log for one season: one line per game - round,
-    opponent, result, and their stats - GAME_LOG_GAMES_PER_PAGE games a
-    page. "Open a game..." shows that match's full stats (Match Centre's
+    """A player's game log for one season: two lines per game - round,
+    opponent and result, then their stats as a stat table row
+    (utils.stat_table_row) under the headers - GAME_LOG_GAMES_PER_PAGE games
+    a page. "Open a game..." shows that match's full stats (Match Centre's
     match stats screen); Back returns to whatever opened the log."""
 
     def __init__(self, bot, name, emoji_id, season_number, games, back_view=None, back_embed=None):
@@ -713,9 +730,6 @@ class GameLogView(discord.ui.View):
         self.games = games
         self.back_view = back_view
         self.back_embed = back_embed
-        # Hitouts only matter for players who take them - a column of zeros
-        # for everyone else would just be noise.
-        self.show_hitouts = any(game["hitouts"] for game in games)
         self.page = 0
         self.update_components()
 
@@ -729,25 +743,19 @@ class GameLogView(discord.ui.View):
 
     def game_line(self, game):
         opponent = get_team_emoji_str(self.bot, game["opponent_emoji_id"]) or f"{game['opponent']} "
-        line = (f"`{game['round']:<3}` v {opponent}{game['result']} - "
-                f"{game['disposals']} D · {game['goals']}.{game['behinds']} · {game['marks']} M · "
-                f"{game['tackles']} T · {game['spoils']} S")
-        if self.show_hitouts:
-            line += f" · {game['hitouts']} HO"
-        return line
+        return (f"`{game['round']:<3}` v {opponent}{game['result']}\n"
+                + stat_table_row(lambda key: game.get(key, 0)))
 
     def create_embed(self):
         emoji = get_team_emoji_str(self.bot, self.emoji_id)
         season = f"Season {self.season_number} " if self.season_number else ""
         embed = discord.Embed(
             title=f"{emoji}{self.name} - {season}Per-Match Stats",
-            description="\n".join(self.game_line(game) for game in self.page_games()) or "No games played this season.",
+            description=(stat_table_header() + "\n\n" + "\n".join(self.game_line(game) for game in self.page_games())
+                         if self.games else "No games played this season."),
             color=discord.Color.blue(),
         )
-        legend = "D disposals · G.B goals.behinds · M marks · T tackles · S spoils"
-        if self.show_hitouts:
-            legend += " · HO hitouts"
-        embed.set_footer(text=f"{len(self.games)} games · {legend}")
+        embed.set_footer(text=f"{len(self.games)} games · {STAT_TABLE_LEGEND}")
         return embed
 
     def update_components(self):

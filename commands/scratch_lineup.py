@@ -24,7 +24,8 @@ tables - a scratch team is not a real team and never touches the ladder,
 import discord
 import aiosqlite
 from config import DB_PATH
-from utils import fetch_teams_for_dropdown, build_team_options, DISCORD_SELECT_MAX_OPTIONS, get_team_emoji, get_team_emoji_str, add_page_buttons
+from utils import (fetch_teams_for_dropdown, build_team_options, DISCORD_SELECT_MAX_OPTIONS, get_team_emoji,
+                   get_team_emoji_str, add_page_buttons, stat_table_header, stat_table_row, STAT_TABLE_LEGEND)
 from commands.lineup_commands import (
     AFL_POSITIONS, fits_without_penalty,
     build_position_options, build_player_options, build_lineup_field_text,
@@ -94,40 +95,37 @@ def _next_empty_position(lineup, after_position):
     return None
 
 
-def _format_player_stat_line(stat_line):
-    """One player's two-line entry for the full-stats embed:
-        **Name** (Pos) - **Slot**
-        1.1, 20 disposals, 5 marks, 4 tackles, 2 spoils, 20 hitouts
-    The bolded name and bolded slot anchor the first line for scanning;
-    goals/behinds are the standard AFL scoreboard "g.b" notation (e.g.
-    "3.2", unlabelled - the format itself is the convention) and every
-    other stat is spelled out in full, on their own line underneath.
-    Hitouts are omitted entirely for a player with none (almost always
-    everyone except rucks) rather than cluttering every line with a
-    near-universal "0 hitouts"."""
+def _format_player_stat_entry(stat_line):
+    """One player's two-line entry: **Name** (preferred position) - **Slot**
+    in plain text, then his stats underneath as a stat table row (see
+    utils.stat_table_row) - two short lines rather than one long one, so
+    nothing wraps on a phone."""
     p = stat_line.player
-    stat_parts = [
-        f"{stat_line.goals}.{stat_line.behinds}",
-        f"{stat_line.disposals} disposals",
-        f"{stat_line.marks} marks",
-        f"{stat_line.tackles} tackles",
-        f"{stat_line.spoils} spoils",
-    ]
-    if stat_line.hitouts > 0:
-        stat_parts.append(f"{stat_line.hitouts} hitouts")
-    stats = ", ".join(stat_parts)
-    return f"**{p.name}** ({p.position}) - **{p.slot}**\n{stats}"
+    return f"**{p.name}** ({p.position}) - **{p.slot}**\n" + stat_table_row(lambda key: getattr(stat_line, key))
 
 
-def _format_team_stats_body(team_result):
-    """One team's full player stats as a single newline-joined block,
-    ordered by AFL_POSITIONS slot order (defense -> midfield -> forward ->
-    ruck -> interchange) - no visible section headers, just the sort
-    order, since a 23-player x 2-line list already exceeds a single
-    embed field's 1024-char limit and goes in the embed's description
-    instead (4096-char budget)."""
+FULL_STATS_PLAYERS_PER_EMBED = 12
+
+
+def _format_team_stats_bodies(team_result):
+    """One team's full player stats - the stat names along the top, then a
+    two-line entry per player (see _format_player_stat_entry) in
+    AFL_POSITIONS slot order (defense -> midfield -> forward -> ruck ->
+    interchange). Each stat is its own padded inline code span (see
+    utils.stat_table_row), so the numbers line up under the headers. Goes in the
+    embed's description (4096-char budget) - 23 players is too much for a
+    1024-char field."""
     stat_lines = sorted(team_result.stat_lines.values(), key=lambda s: AFL_POSITIONS.index(s.player.slot))
-    return "\n".join(_format_player_stat_line(s) for s in stat_lines)
+    header = stat_table_header()
+    # Split into chunks of FULL_STATS_PLAYERS_PER_EMBED, each its own embed
+    # with the headers repeated - Discord stops drawing an embed description
+    # after about 200 pieces of formatting (code spans and bold combined;
+    # tested on the test server - plain text lines aren't limited), however
+    # far under the character limit it is. A full team (~240) cut off at the
+    # ruck; 12 players is ~154.
+    chunks = [stat_lines[i:i + FULL_STATS_PLAYERS_PER_EMBED]
+              for i in range(0, len(stat_lines), FULL_STATS_PLAYERS_PER_EMBED)]
+    return [header + "\n\n" + "\n".join(_format_player_stat_entry(s) for s in chunk) for chunk in chunks]
 
 
 def _build_score_embed(team1_name, team2_name, result):
@@ -151,18 +149,19 @@ def build_full_stats_embeds(team1_name, team2_name, result):
     rather than one combined embed - each team's full 23-player body goes
     in the embed's description (4096-char budget), not a field (1024-char
     cap, too small for a flat 23-player list) - and mirrors
-    build_final_result_embed's one-embed/field-per-team pattern. A
-    monospace grid was tried first but Discord's default font isn't
-    reliably fixed-width across clients, so columns didn't actually line
-    up - this instead reads as a short stat sentence per player."""
+    build_final_result_embed's one-embed/field-per-team pattern. Each
+    table cell is an inline code span, which every client renders in a
+    fixed-width font, so the columns line up (plain text doesn't). The last
+    embed carries the column legend."""
     embeds = [_build_score_embed(team1_name, team2_name, result)]
     for team_name, team_result in ((team1_name, result.home), (team2_name, result.away)):
-        embed = discord.Embed(
-            title=team_name,
-            description=_format_team_stats_body(team_result),
-            color=discord.Color.blurple()
-        )
-        embeds.append(embed)
+        for index, body in enumerate(_format_team_stats_bodies(team_result)):
+            embeds.append(discord.Embed(
+                title=team_name if index == 0 else None,
+                description=body,
+                color=discord.Color.blurple()
+            ))
+    embeds[-1].set_footer(text=STAT_TABLE_LEGEND)
     return embeds
 
 
@@ -803,16 +802,17 @@ class _ScratchTeamFilterSelect(discord.ui.Select):
         # include_draft_pool=True: Draft Pool is a real teams row (undrafted
         # players actually sit on it, players.team_id = that row's
         # team_id) - it belongs in this list like any other team. Delisted
-        # players (players.team_id IS NULL) get their own option at the end.
+        # players (players.team_id IS NULL) get their own "Delisted" entry
+        # first, the same way /filterplayers' team filter has it.
         selected = None if parent_view.search else parent_view.team_filter_id
         options = build_team_options(
             parent_view.cog.bot, teams,
             selected=selected if selected != DELISTED_FILTER else None,
+            extra_options=[discord.SelectOption(
+                label="Delisted", value=DELISTED_FILTER, default=selected == DELISTED_FILTER,
+            )],
             include_draft_pool=True,
         )
-        options = options[:DISCORD_SELECT_MAX_OPTIONS - 1] + [discord.SelectOption(
-            label="Delisted players", value=DELISTED_FILTER, default=selected == DELISTED_FILTER,
-        )]
         super().__init__(placeholder="Filter players by team...", options=options)
         self.parent_view = parent_view
 

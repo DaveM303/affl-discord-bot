@@ -1,6 +1,7 @@
 """Simulate a full round-robin season using match_sim.py and print the
 resulting ladder, with optional top-10 leaderboards (goals, disposals,
-marks, tackles, spoils, hitouts, brownlow votes, best & fairest votes) as
+marks, tackles, spoils, hitouts, clearances, score involvements, rebound 50s,
+intercept marks, fantasy points, brownlow votes, best & fairest votes) as
 season totals and/or single-game bests.
 Every team plays every other team --rounds times (default 1 - once each),
 using their current lineups - fast way to sanity-check the model's overall
@@ -16,6 +17,9 @@ Usage:
     py sim_season.py --seed 42
     py sim_season.py --goals --disposals             (season-total leaderboards)
     py sim_season.py --best-goals --best-disposals    (single-game best performances)
+    py sim_season.py --clearances --score-involvements --rebound-50s --intercept-marks
+    py sim_season.py --best-clearances --best-score-involvements
+    py sim_season.py --fantasy-points --best-fantasy-points
     py sim_season.py --brownlow                       (season Brownlow medal tally)
     py sim_season.py --bestfairest                    (season best & fairest tally, per club)
     py sim_season.py --bestfairest-team Eagles         (full B&F vote count for one team)
@@ -36,6 +40,11 @@ LEADERBOARD_STATS = [
     ("tackles", "tackles", "Tackle winners", "tackles", False),
     ("spoils", "spoils", "Spoil winners", "spoils", False),
     ("hitouts", "hitouts", "Hitout winners", "hitouts", True),
+    ("clearances", "clearances", "Clearance winners", "clearances", True),
+    ("score_involvements", "score-involvements", "Score involvement leaders", "score involvements", False),
+    ("rebound_50s", "rebound-50s", "Rebound 50 leaders", "rebound 50s", True),
+    ("intercept_marks", "intercept-marks", "Intercept mark leaders", "intercept marks", True),
+    ("fantasy_points", "fantasy-points", "Fantasy point leaders", "fantasy points", False),
 ]
 # brownlow_votes/best_fairest_votes aren't PlayerStatLine attributes -
 # brownlow_votes is a per-MATCH ranking across both teams combined (see
@@ -322,8 +331,10 @@ def main():
         print("--rounds must be at least 1.")
         return
 
-    requested_totals = {stat_name for stat_name, flag_name, _, _, _ in LEADERBOARD_STATS if getattr(args, flag_name)}
-    requested_bests = {stat_name for stat_name, flag_name, _, _, _ in LEADERBOARD_STATS if getattr(args, f"best_{flag_name}")}
+    requested_totals = {stat_name for stat_name, flag_name, _, _, _ in LEADERBOARD_STATS
+                        if getattr(args, flag_name.replace("-", "_"))}
+    requested_bests = {stat_name for stat_name, flag_name, _, _, _ in LEADERBOARD_STATS
+                       if getattr(args, f"best_{flag_name.replace('-', '_')}")}
 
     run_season(args.variance, args.seed, args.rounds, requested_totals, requested_bests,
                args.brownlow, args.bestfairest, best_fairest_team=args.bestfairest_team)
