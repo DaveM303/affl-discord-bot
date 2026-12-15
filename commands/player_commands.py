@@ -59,7 +59,7 @@ class PlayerCommands(commands.Cog):
                 row = await cursor.fetchone()
             if row:
                 name = row[0]
-        await interaction.response.send_message(f"{name}'s injury proneness rate set to {number}",
+        await interaction.response.send_message(f"**{name}**'s injury proneness rate set to **{number}**",
                                                 allowed_mentions=discord.AllowedMentions.none())
 
     @app_commands.command(name="player", description="Look up player information")
