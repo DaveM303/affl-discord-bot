@@ -46,22 +46,6 @@ class PlayerCommands(commands.Cog):
         # Return up to 25 choices (Discord limit)
         return choices[:25]
 
-    @app_commands.command(name="injuryproneness", description="Set a player's injury proneness rate")
-    @app_commands.describe(player="The player", number="Their new injury proneness rate")
-    @app_commands.autocomplete(player=player_name_autocomplete)
-    async def injury_proneness(self, interaction: discord.Interaction, player: str, number: str):
-        """A joke: there's no injury proneness stat, so this changes nothing -
-        it only posts the message (publicly)."""
-        name = player
-        if player.isdigit():   # picked from the autocomplete (its value is the player_id)
-            async with aiosqlite.connect(DB_PATH) as db:
-                cursor = await db.execute("SELECT name FROM players WHERE player_id = ?", (int(player),))
-                row = await cursor.fetchone()
-            if row:
-                name = row[0]
-        await interaction.response.send_message(f"**{name}**'s injury proneness rate set to **{number}**",
-                                                allowed_mentions=discord.AllowedMentions.none())
-
     @app_commands.command(name="player", description="Look up player information")
     @app_commands.describe(
         name1="First player name to search",
