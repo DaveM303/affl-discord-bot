@@ -99,7 +99,9 @@ class PreseasonPlan:
 
         def line(c):
             team = get_team_emoji_str(bot, c["emoji_id"]) or f"{c['team_name']} "
-            return f"• {team}{c['name']} ({c['age']}): {c['old']} → {c['new']} **{c['new'] - c['old']:+d}**"
+            delta = c["new"] - c["old"]
+            change = f"{c['old']} → {c['new']} (**{delta:+d}**)" if delta else f"{c['new']} (=)"
+            return f"• {team}{c['name']} - {c['age']}yo, {change}"
 
         ranked = sorted(developed, key=lambda c: c["new"] - c["old"])
         lines += ["", "**Biggest risers:**"] + [line(c) for c in reversed(ranked[-5:])]
@@ -194,14 +196,14 @@ async def undo_preseason(db, season_number):
 
 def team_changes_embed(bot, team_name, emoji_id, rows, next_season):
     """A team's preseason list, laid out like /roster: a field per position,
-    best players first, each with their age and how their OVR changed.
+    best players first, each with their age then how their OVR changed.
     rows: (name, position, age, old, new)."""
     from positions import POSITION_DISPLAY_ORDER
     groups = {}
     for name, position, age, old, new in sorted(rows, key=lambda r: (-r[4], r[0])):
         delta = new - old
-        change = f"{old} → {new} ({delta:+d})" if delta else f"{new} (no change)"
-        groups.setdefault(position, []).append(f"**{name}** - {change}, {age}yo")
+        change = f"{old} → {new} ({delta:+d})" if delta else f"{new} (=)"
+        groups.setdefault(position, []).append(f"**{name}** - {age}yo, {change}")
     emoji = get_team_emoji_str(bot, emoji_id)
     embed = discord.Embed(title=f"{emoji}Preseason - Player Development", color=discord.Color.teal())
     order = list(POSITION_DISPLAY_ORDER) + sorted(p for p in groups if p not in POSITION_DISPLAY_ORDER)
