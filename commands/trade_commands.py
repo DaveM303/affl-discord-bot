@@ -2742,8 +2742,14 @@ class RespondToTradeView(discord.ui.View):
         if self.trade_id in view.pending_trades:
             view.current_page = view.pending_trades.index(self.trade_id)
         else:
-            # Trade no longer pending
-            await interaction.response.send_message("❌ This trade is no longer pending approval.", ephemeral=True)
+            # Trade no longer pending - say what happened to it, with a way
+            # into the trades that still are.
+            async with aiosqlite.connect(DB_PATH) as db:
+                cursor = await db.execute("SELECT status FROM trades WHERE trade_id = ?", (self.trade_id,))
+                row = await cursor.fetchone()
+            what = _TRADE_STATUS_TEXT.get(row[0], f"is {row[0]}") if row else "no longer exists"
+            await interaction.response.send_message(f"❌ This trade {what}.", view=_ViewPendingTradesView(self.bot),
+                                                    ephemeral=True)
             return
 
         # Create the embed and buttons
@@ -2751,6 +2757,21 @@ class RespondToTradeView(discord.ui.View):
         await view.add_page_buttons()
 
         await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+
+
+class _ViewPendingTradesView(discord.ui.View):
+    """The button under 'this trade has already been approved/vetoed': turns
+    that message into the list of trades still pending approval."""
+    def __init__(self, bot):
+        super().__init__(timeout=600)
+        self.bot = bot
+
+    @discord.ui.button(label="View Pending Trades", emoji="📋", style=discord.ButtonStyle.blurple)
+    async def view_pending(self, interaction: discord.Interaction, button: discord.ui.Button):
+        view = PendingTradesView(self.bot, interaction.guild, self.bot.get_cog('TradeCommands'))
+        embed = await view.create_page_embed()
+        await view.add_page_buttons()
+        await interaction.response.edit_message(content=None, embed=embed, view=view)
 
 
 class ModeratorApprovalView(discord.ui.View):
