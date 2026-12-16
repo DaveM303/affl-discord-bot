@@ -2021,20 +2021,20 @@ class DraftPickView(discord.ui.View):
                     if fs_emoji_id:
                         fs_emoji_str = get_team_emoji_str(self.bot, fs_emoji_id)
 
-                    # Get plays_like info
+                    # Get son_of info
                     cursor = await db.execute(
-                        "SELECT plays_like FROM players WHERE player_id = ?",
+                        "SELECT son_of FROM players WHERE player_id = ?",
                         (player_id,)
                     )
-                    plays_like_result = await cursor.fetchone()
-                    plays_like = plays_like_result[0] if plays_like_result and plays_like_result[0] else None
+                    son_of_result = await cursor.fetchone()
+                    son_of = son_of_result[0] if son_of_result and son_of_result[0] else None
 
                     # Build main message line
                     message = f"**Pick {self.pick_number}:** {bidding_emoji_str}select **{player_name.upper()}** ({pos}, {age} yo, {ovr} OVR)"
 
-                    # Add plays like on main line
-                    if plays_like:
-                        message += f" - Plays like *{plays_like}*"
+                    # Add son of on main line
+                    if son_of:
+                        message += f" - *son of {son_of}*"
 
                     # Add matching status on new line
                     message += f"\n└ {fs_emoji_str}Unable to match"
@@ -2097,17 +2097,17 @@ class DraftPickView(discord.ui.View):
             else:
                 # Get player info
                 cursor = await db.execute(
-                    "SELECT name, position, age, overall_rating, plays_like, father_son_club_id FROM players WHERE player_id = ?",
+                    "SELECT name, position, age, overall_rating, son_of, father_son_club_id FROM players WHERE player_id = ?",
                     (player_id,)
                 )
                 player_data = await cursor.fetchone()
-                player_name, pos, age, ovr, plays_like, father_son_club_id = player_data
+                player_name, pos, age, ovr, son_of, father_son_club_id = player_data
 
                 message = f"**Pick {pick_num}:** {emoji_str}select **{player_name.upper()}** ({pos}, {age} yo, {ovr} OVR)"
 
-                # Add plays like info on main line
-                if plays_like:
-                    message += f" - Plays like *{plays_like}*"
+                # Add son of info on main line
+                if son_of:
+                    message += f" - *son of {son_of}*"
 
             await draft_channel.send(message)
 
@@ -2481,22 +2481,22 @@ class FatherSonMatchView(discord.ui.View):
             if fs_emoji_id:
                 fs_emoji_str = get_team_emoji_str(self.bot, fs_emoji_id)
 
-            # Get plays_like info
+            # Get son_of info
             cursor = await db.execute(
-                "SELECT plays_like FROM players WHERE player_id = ?",
+                "SELECT son_of FROM players WHERE player_id = ?",
                 (self.player_id,)
             )
-            plays_like_result = await cursor.fetchone()
-            plays_like = plays_like_result[0] if plays_like_result and plays_like_result[0] else None
+            son_of_result = await cursor.fetchone()
+            son_of = son_of_result[0] if son_of_result and son_of_result[0] else None
 
             # Build main message line
             # If matched, F/S team selects. If not matched, bidding team selects.
             selecting_emoji = fs_emoji_str if matched else bidding_emoji_str
             message = f"**Pick {self.bid_pick_number}:** {selecting_emoji}select **{self.player_name.upper()}** ({self.pos}, {self.age} yo, {self.ovr} OVR)"
 
-            # Add plays like on main line
-            if plays_like:
-                message += f" - Plays like *{plays_like}*"
+            # Add son of on main line
+            if son_of:
+                message += f" - *son of {son_of}*"
 
             # Add matching status on new line
             if matched:

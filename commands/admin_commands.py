@@ -575,7 +575,7 @@ class AdminCommands(commands.Cog):
         age="Player age",
         team_name="Team name (leave empty for delisted)",
         contract_expiry="Contract expiry season (optional)",
-        plays_like="Who they play like, e.g. Dustin Martin (optional)",
+        son_of="Whose son they are, e.g. Gary Ablett (optional)",
         father_son_club="Club they're a father-son selection for (optional)"
     )
     @app_commands.autocomplete(position=position_autocomplete, father_son_club=father_son_autocomplete)
@@ -588,7 +588,7 @@ class AdminCommands(commands.Cog):
         age: int,
         team_name: str = None,
         contract_expiry: int = None,
-        plays_like: str = None,
+        son_of: str = None,
         father_son_club: str = None
     ):
         is_valid, normalized_pos = validate_position(position)
@@ -635,7 +635,7 @@ class AdminCommands(commands.Cog):
                         ephemeral=True
                     )
                     return
-            plays_like = plays_like.strip() if plays_like and plays_like.strip() else None
+            son_of = son_of.strip() if son_of and son_of.strip() else None
 
             # Calculate birth_year from age
             current_year = await get_current_year(db)
@@ -646,18 +646,18 @@ class AdminCommands(commands.Cog):
             # Add player
             await db.execute(
                 """INSERT INTO players (name, position, overall_rating, age, birth_year, team_id, contract_expiry,
-                                        plays_like, father_son_club_id)
+                                        son_of, father_son_club_id)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (name, normalized_pos, rating, age, birth_year, team_id, contract_expiry,
-                 plays_like, father_son[0] if father_son else None)
+                 son_of, father_son[0] if father_son else None)
             )
             await db.commit()
 
             team_text = f"to **{team_name}**" if team_name else "as delisted"
             contract_text = f", contract expires Season {contract_expiry}" if contract_expiry else ""
             success_msg = f"✅ Added **{name}** ({normalized_pos}, {rating} OVR, {age}yo{contract_text}) {team_text}!"
-            if plays_like:
-                success_msg += f"\nPlays like *{plays_like}*"
+            if son_of:
+                success_msg += f"\n*Son of {son_of}*"
             if father_son:
                 success_msg += f"\nFather-son: **{father_son[1]}**"
 
@@ -675,7 +675,7 @@ class AdminCommands(commands.Cog):
                 "**Importing players**\n"
                 "1. Open this template in Excel or Google Sheets and add one row per player.\n"
                 "2. **Name, Position, OVR, Age** are required. **Team** is the team's name, `Draft Pool` for "
-                "draft prospects, or blank for delisted. **Contract Expiry** (a season number), **Plays Like** "
+                "draft prospects, or blank for delisted. **Contract Expiry** (a season number), **Son Of** "
                 "and **Father-Son Club** are optional.\n"
                 "3. Save it as **CSV** (Excel: Save As > CSV; Google Sheets: File > Download > CSV) and run "
                 "`/importplayers` again with the file attached.\n\n"
@@ -752,7 +752,7 @@ class AdminCommands(commands.Cog):
         position="New position (optional)",
         team="New team (optional, use 'delisted' to release)",
         contract_expiry="Contract expiry season (optional)",
-        plays_like="Who they play like (optional, 'none' to clear)",
+        son_of="Whose son they are (optional, 'none' to clear)",
         father_son_club="Father-son club (optional, 'none' to clear)"
     )
     @app_commands.autocomplete(position=position_autocomplete, name=player_name_autocomplete, team=team_autocomplete,
@@ -767,7 +767,7 @@ class AdminCommands(commands.Cog):
         position: str = None,
         team: str = None,
         contract_expiry: int = None,
-        plays_like: str = None,
+        son_of: str = None,
         father_son_club: str = None
     ):
         async with aiosqlite.connect(DB_PATH) as db:
@@ -783,7 +783,7 @@ class AdminCommands(commands.Cog):
 
             cursor = await db.execute(
                 """SELECT p.player_id, p.name, p.overall_rating, p.age, p.position, p.team_id, p.contract_expiry,
-                          p.plays_like, fs.team_name
+                          p.son_of, fs.team_name
                    FROM players p LEFT JOIN teams fs ON p.father_son_club_id = fs.team_id
                    WHERE p.player_id = ?""",
                 (player_id,)
@@ -798,7 +798,7 @@ class AdminCommands(commands.Cog):
                 return
 
             (player_id, player_name, old_rating, old_age, old_position, old_team_id, old_contract_expiry,
-             old_plays_like, old_father_son_name) = player
+             old_son_of, old_father_son_name) = player
 
             # Get old team name if exists
             old_team_name = None
@@ -922,11 +922,11 @@ class AdminCommands(commands.Cog):
                 old_expiry_display = f"Season {old_contract_expiry}" if old_contract_expiry else "None"
                 changes.append(f"Contract Expiry: {old_expiry_display} → Season {contract_expiry}")
 
-            if plays_like is not None:
-                new_plays_like = None if plays_like.strip().lower() in ("", "none") else plays_like.strip()
-                updates.append("plays_like = ?")
-                values.append(new_plays_like)
-                changes.append(f"Plays Like: {old_plays_like or 'None'} → {new_plays_like or 'None'}")
+            if son_of is not None:
+                new_son_of = None if son_of.strip().lower() in ("", "none") else son_of.strip()
+                updates.append("son_of = ?")
+                values.append(new_son_of)
+                changes.append(f"Son Of: {old_son_of or 'None'} → {new_son_of or 'None'}")
 
             if father_son_club is not None:
                 if father_son_club.strip().lower() in ("", "none"):
@@ -1201,7 +1201,7 @@ PLAYER_IMPORT_LINES_SHOWN = 15
 DRAFT_POOL_TEAM = "Draft Pool"
 
 # CSV column -> accepted header spellings, compared with everything but
-# letters and digits stripped and lowercased ("Plays Like" -> "playslike").
+# letters and digits stripped and lowercased ("Son Of" -> "sonof").
 # Any header starting "father" also counts as the father-son club.
 PLAYER_IMPORT_COLUMNS = {
     "name": ("name", "player", "playername"),
@@ -1210,15 +1210,15 @@ PLAYER_IMPORT_COLUMNS = {
     "age": ("age",),
     "team": ("team", "club", "teamname"),
     "contract_expiry": ("contractexpiry", "contract", "expiry", "contractend"),
-    "plays_like": ("playslike",),
+    "son_of": ("sonof",),
     "father_son": ("fsclub", "fs"),
 }
 PLAYER_IMPORT_REQUIRED = ("name", "position", "ovr", "age")
 DELISTED_WORDS = ("", "delisted", "none", "free agent", "fa")
 
 PLAYER_IMPORT_TEMPLATE = (
-    "Name,Position,OVR,Age,Team,Contract Expiry,Plays Like,Father-Son Club\r\n"
-    "Harley Reid,MID-FWD,72,18,Draft Pool,,Dustin Martin,\r\n"
+    "Name,Position,OVR,Age,Team,Contract Expiry,Son Of,Father-Son Club\r\n"
+    "Harry Curnow,KEY FWD,72,18,Draft Pool,,Charlie Curnow,\r\n"
     "Jed Walter,KEY FWD,68,18,Draft Pool,,,Gold Coast Suns\r\n"
 )
 
@@ -1231,7 +1231,7 @@ def parse_players_csv(data, teams):
     """Reads a players CSV (bytes). teams: [(team_id, team_name)], used for
     the Team and Father-Son Club columns. Returns (players, errors):
     players is a list of dicts (name, position, ovr, age, team_id,
-    team_name, contract_expiry, plays_like, father_son_club_id, row) for
+    team_name, contract_expiry, son_of, father_son_club_id, row) for
     every valid row; errors is a list of "Row N (name): ..." strings, rows
     numbered as a spreadsheet shows them (the header is row 1)."""
     import csv
@@ -1342,7 +1342,7 @@ def parse_players_csv(data, teams):
             "name": name, "position": position, "ovr": numbers["ovr"], "age": numbers["age"],
             "team_id": team[0] if team else None, "team_name": team[1] if team else "Delisted",
             "contract_expiry": numbers.get("contract_expiry"),
-            "plays_like": cell("plays_like") or None,
+            "son_of": cell("son_of") or None,
             "father_son_club_id": club[0] if club else None,
             "row": row_number,
         })
@@ -1405,7 +1405,7 @@ class PlayerImportView(discord.ui.View):
         embed = discord.Embed(title=f"Import players - {filename}", description="\n".join(lines)[:4000],
                               color=discord.Color.blurple())
         sample = [f"{p['name']} · {p['position']} · {p['ovr']} OVR · {p['age']}yo · {p['team_name']}"
-                  + (f" · plays like {p['plays_like']}" if p["plays_like"] else "")
+                  + (f" · son of {p['son_of']}" if p["son_of"] else "")
                   for p in self.adding[:10]]
         if sample:
             embed.add_field(name="First rows", value="\n".join(sample)[:1024], inline=False)
@@ -1424,10 +1424,10 @@ class PlayerImportView(discord.ui.View):
             current_year = await get_current_year(db) or 1
             await db.executemany(
                 """INSERT INTO players (name, position, overall_rating, age, birth_year, team_id,
-                                        contract_expiry, plays_like, father_son_club_id)
+                                        contract_expiry, son_of, father_son_club_id)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 [(p["name"], p["position"], p["ovr"], p["age"], current_year - p["age"], p["team_id"],
-                  p["contract_expiry"], p["plays_like"], p["father_son_club_id"]) for p in self.adding],
+                  p["contract_expiry"], p["son_of"], p["father_son_club_id"]) for p in self.adding],
             )
             await db.commit()
         destinations = {}
