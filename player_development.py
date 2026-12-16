@@ -3,18 +3,22 @@ logic, no discord.py or database (same separation as match_sim.py and
 fixture_generator.py): the preseason (commands/preseason.py) and the
 balance tool (sim_preseason.py) both call develop().
 
+The age curve copies the league's manual OVR changes from the Season 7-9
+offseasons (BASE_GROWTH and DECLINE give their average change at each age,
+games boost included), and the yearly spread matches theirs too - except
+that nobody drops before NO_DROP_BEFORE_AGE, where those seasons had some
+27-28 year olds dropping.
+As with the manual changes, a player's OVR doesn't affect how much they
+change - only the 99 limit does.
+
 There's no hidden rating deciding how good a player becomes: a player's
-draft OVR does most of that, because everyone grows at much the same rate
-(with a little luck), so a draftee's peak ends up around their draft OVR +
-12-13. Only the highest-rated draftees get near 99, without any cap
-stopping anyone - just growth slowing over the last few points
-(HEADROOM_FROM).
+draft OVR does most of that, because everyone grows at much the same rate,
+with a little luck each year.
 
 Each preseason a player:
   - under NO_DROP_BEFORE_AGE grows: BASE_GROWTH[age] (a lot when young,
     nothing from about 29), a bit more for having played games
-    (GAMES_BOOST), times their LUCK for the year - a small spread
-    (LUCK_SPREAD), partly carried over from last year (MOMENTUM), so
+    (GAMES_BOOST), plus or minus their luck for the year (GROWTH_SD), so
     there are no huge one-year jumps but careers still differ. They never
     go down;
   - from NO_DROP_BEFORE_AGE holds or declines: DECLINE[age] a year, with a
@@ -35,36 +39,45 @@ MIN_OVR = 40
 
 # --- development ----------------------------------------------------------------
 
-# OVR gained a year by a player with average luck, by the age they turn for
-# the coming season.
-BASE_GROWTH = {19: 1.9, 20: 1.8, 21: 1.6, 22: 1.6, 23: 1.55, 24: 1.5, 25: 1.45, 26: 1.25, 27: 0.95, 28: 0.2}
-# Growth slows from this OVR, down to nothing at MAX_OVR.
-HEADROOM_FROM = 96
+# OVR gained a year by a player with average luck and no games played, by
+# the age they turn for the coming season. Set so that, with the games
+# boost a typical player of that age gets, the average matches the Season
+# 7-9 manual changes (by offseason age, lightly smoothed: 19 +2.41,
+# 20 +2.10, 21 +2.10, 22 +1.97, 23 +1.80, 24 +1.59, 25 +0.95, 26 +0.82,
+# 27 +0.15).
+BASE_GROWTH = {20: 2.32, 21: 2.01, 22: 1.94, 23: 1.67, 24: 1.66, 25: 1.44, 26: 0.86, 27: 0.73, 28: 0.15}
 # Extra growth for games played last season: the growth is multiplied by
 # 1 + GAMES_BOOST * (share of the season's games played).
 GAMES_BOOST = {19: 0.30, 20: 0.30, 21: 0.30, 22: 0.30, 23: 0.30, 24: 0.15, 25: 0.15, 26: 0.15, 27: 0.15}
 # Below this age (the age turned) a player's OVR never goes down: they grow
 # or hold. From it on they hold or decline.
 NO_DROP_BEFORE_AGE = 30
-# A year's luck multiplies that year's growth: LUCK_SPREAD sets how far it
-# strays from 1 (a lognormal, averaging 1), MOMENTUM how much of last
-# year's luck carries into this year's (0 = none, 1 = all).
-LUCK_SPREAD = 0.25
-MOMENTUM = 0.2
-# OVR lost a year to age, from NO_DROP_BEFORE_AGE (by the age turned).
-# Ages past the table use its last value.
-DECLINE = {30: 0.4, 31: 1.3, 32: 1.6, 33: 1.9, 34: 3.0, 35: 4.0, 36: 5.0}
+# A year's luck adds to or takes from that year's growth: GROWTH_SD is
+# how far it typically strays (in OVR, before rounding - scaled down when
+# the growth itself is under 1, so a player expected to grow 0.2 doesn't
+# swing either way). MOMENTUM is how much of last year's luck carries into
+# this year's (0 = none, 1 = all - the manual changes had none).
+GROWTH_SD = 0.6
+MOMENTUM = 0.0
+# OVR lost a year to age, from NO_DROP_BEFORE_AGE (by the age turned), not
+# counting slumps. Ages past the table use its last value. Matches Seasons
+# 7-9 (by offseason age: 29 -1.71, 30 -2.22, 31 -2.56, 32 -2.97,
+# 33 -3.22, 34 -3.64; extended past that, where they had very few players).
+DECLINE = {30: 1.63, 31: 2.14, 32: 2.48, 33: 2.89, 34: 3.14, 35: 3.56, 36: 3.92, 37: 4.4}
 # From NO_DROP_BEFORE_AGE: a little randomness either way around the
 # decline, so some veterans hold on for a year and others drop sharply,
 # and the odd slump.
-NOISE_SD = 0.8
+NOISE_SD = 0.5
 SLUMP_CHANCE = 0.04
 SLUMP_LOSS = (1, 3)
 
 # --- players already in the league when this began ---------------------------------
 
-# Whether they get a cap (established_cap). Draftees never do.
-ESTABLISHED_CAP = True
+# Whether they get a cap (established_cap). Draftees never do. Off: with the
+# Season 7-9 curve the growth of the league's big mid-20s group is mild
+# enough to leave alone, and a cap would hold back clubs with many players
+# that age.
+ESTABLISHED_CAP = False
 # For established_cap: the share of the season an established player is
 # assumed to play, and the share of an average player's remaining growth
 # their cap allows.
@@ -77,11 +90,6 @@ ESTIMATE_OLD_AGE = 24
 
 def base_growth(age):
     return BASE_GROWTH.get(age, BASE_GROWTH[min(BASE_GROWTH)] if age < min(BASE_GROWTH) else 0.0)
-
-
-def headroom(ovr):
-    """1 below HEADROOM_FROM, falling to 0 at MAX_OVR."""
-    return max(0.0, min(1.0, (MAX_OVR - ovr) / (MAX_OVR - HEADROOM_FROM)))
 
 
 def decline(age):
@@ -113,9 +121,8 @@ def develop(age, ovr, games_share=0.0, last_luck=0.0, rng=None, cap=None):
     rng = rng or random.Random()
     if age < NO_DROP_BEFORE_AGE:
         luck = MOMENTUM * last_luck + math.sqrt(1 - MOMENTUM ** 2) * rng.gauss(0, 1)
-        change = base_growth(age) * headroom(ovr) \
-            * (1 + GAMES_BOOST.get(age, 0.0) * max(0.0, min(1.0, games_share))) \
-            * math.exp(LUCK_SPREAD * luck - LUCK_SPREAD ** 2 / 2)
+        growth = base_growth(age) * (1 + GAMES_BOOST.get(age, 0.0) * max(0.0, min(1.0, games_share)))
+        change = max(0.0, growth + GROWTH_SD * min(1.0, growth) * luck)
     else:
         luck = 0.0
         change = -decline(age) + rng.gauss(0, NOISE_SD)

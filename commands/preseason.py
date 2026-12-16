@@ -12,8 +12,9 @@ whether the preseason is run before or after the draft. Delisted players
 
 Each player develops at the age they turn for the coming season (their
 age + 1 - ages themselves update at /startseason), with games played in
-the season just finished counting towards their growth, and their luck
-carrying on from last preseason's (preseason_changes.luck).
+the season just finished counting towards their growth. Their luck is
+stored (preseason_changes.luck) for player_development.MOMENTUM, which
+carries it into the next preseason (currently 0 - no carry-over).
 
 The very first preseason also gives every player already in the league
 (not new draftees) a cap - players.established_cap, from
