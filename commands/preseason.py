@@ -211,8 +211,8 @@ def team_changes_embed(bot, team_name, emoji_id, rows, next_season):
     lines = [code_cells([f"{'Player':>{width}}", "Age", f"{'OVR':<11}"])]
     for name, _position, age, old, new in rows:
         delta = new - old
-        # "97 → 99  +2" or "     93   =" - the new OVR always in the same column
-        change = f"{old:>2} → {new:>2} {delta:+3d}" if delta else f"{new:>7}   ="
+        # "97 → 99  +2" or "93 → 93   ="
+        change = f"{old:>2} → {new:>2} " + (f"{delta:+3d}" if delta else "  =")
         lines.append(code_cells([f"{name:>{width}}", f"{age:>3}", change]))
 
     emoji = get_team_emoji_str(bot, emoji_id)
