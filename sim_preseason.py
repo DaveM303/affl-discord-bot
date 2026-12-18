@@ -101,7 +101,8 @@ def run(db, seasons, seed, draft_size, draft_ovr, quiet=False):
             if p.pop("skip", False):
                 p["age"] += 1
                 continue
-            new, p["luck"] = pd.develop(p["age"] + 1, p["ovr"], share.get(p["id"], 0.0), p["luck"], rng, p["cap"])
+            new, p["luck"] = pd.develop(p["age"] + 1, p["ovr"], share.get(p["id"], 0.0), p["luck"], rng, p["cap"],
+                                        pd.decline_start(p["id"]))
             changes[p["age"]].append(new - p["ovr"])
             p["ovr"] = new
             p["age"] += 1

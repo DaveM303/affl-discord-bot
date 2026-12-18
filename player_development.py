@@ -6,8 +6,10 @@ balance tool (sim_preseason.py) both call develop().
 The age curve copies the league's manual OVR changes from the Season 7-9
 offseasons (BASE_GROWTH and DECLINE give their average change at each age,
 games boost included), and the yearly spread matches theirs too - except
-that nobody drops before NO_DROP_BEFORE_AGE, where those seasons had some
-27-28 year olds dropping.
+for when decline starts. Those seasons had some 27-29 year olds dropping;
+here each player has their own decline start age (decline_start), spread
+over a few years from NO_DROP_BEFORE_AGE, and from it they follow the
+manual changes' decline, counted from their first year of it.
 As with the manual changes, a player's OVR doesn't affect how much they
 change - only the 99 limit does.
 
@@ -16,13 +18,13 @@ draft OVR does most of that, because everyone grows at much the same rate,
 with a little luck each year.
 
 Each preseason a player:
-  - under NO_DROP_BEFORE_AGE grows: BASE_GROWTH[age] (a lot when young,
-    nothing from about 29), a bit more for having played games
+  - before their decline start age grows: BASE_GROWTH[age] (a lot when
+    young, nothing from about 29), a bit more for having played games
     (GAMES_BOOST), plus or minus their luck for the year (GROWTH_SD), so
     there are no huge one-year jumps but careers still differ. They never
     go down;
-  - from NO_DROP_BEFORE_AGE holds or declines: DECLINE[age] a year, with a
-    little randomness (NOISE_SD) and the odd slump.
+  - from it declines: DECLINE[year of decline], with a little randomness
+    (NOISE_SD) and the odd slump.
 
 Players already in the league when this began (ESTABLISHED_CAP) are the
 one exception: each has a cap, estimated from their age and OVR
@@ -46,12 +48,31 @@ MIN_OVR = 40
 # 20 +2.10, 21 +2.10, 22 +1.97, 23 +1.80, 24 +1.59, 25 +0.95, 26 +0.82,
 # 27 +0.15).
 BASE_GROWTH = {20: 2.32, 21: 2.01, 22: 1.94, 23: 1.67, 24: 1.66, 25: 1.44, 26: 0.86, 27: 0.73, 28: 0.15}
+# Planned for later (from LATE_GROWTH_FROM_SEASON's preseason): growth
+# tapering off later in a career - the chance of improving at all about
+# 88% at 25 (offseason age), 85% at 26, then 50% at 27, 25% at 28 and 10% at
+# 29 - with 19-24 year olds growing about 0.2 a year less to keep a
+# career's total the same. Held back for now: with the league's current big
+# mid-20s group it would push many of them into the high 90s at once.
+LATE_BASE_GROWTH = {20: 2.11, 21: 1.8, 22: 1.73, 23: 1.46, 24: 1.45, 25: 1.23, 26: 1.17, 27: 1.05, 28: 0.5,
+                    29: 0.25, 30: 0.1}
+# The season (the one a preseason's OVRs are for) from which
+# LATE_BASE_GROWTH replaces BASE_GROWTH (None = never). Season 17: by then
+# the mid-20s group of Season 11 is about 30, so it doesn't add to their
+# rise into the high 90s.
+LATE_GROWTH_FROM_SEASON = 17
 # Extra growth for games played last season: the growth is multiplied by
 # 1 + GAMES_BOOST * (share of the season's games played).
 GAMES_BOOST = {19: 0.30, 20: 0.30, 21: 0.30, 22: 0.30, 23: 0.30, 24: 0.15, 25: 0.15, 26: 0.15, 27: 0.15}
 # Below this age (the age turned) a player's OVR never goes down: they grow
-# or hold. From it on they hold or decline.
-NO_DROP_BEFORE_AGE = 30
+# or hold. It's the earliest decline start age (DECLINE_START).
+NO_DROP_BEFORE_AGE = 31
+# When each player's decline starts (the age turned) and the share of
+# players starting then - so it's spread over a few years rather than
+# everyone at once. Fixed per player for their whole career
+# (decline_start). By offseason age: 45% start at 30, 80% have by 31, 97% by
+# 32, everyone by 33.
+DECLINE_START = {31: 0.45, 32: 0.35, 33: 0.17, 34: 0.03}
 # A year's luck adds to or takes from that year's growth: GROWTH_SD is
 # how far it typically strays (in OVR, before rounding - scaled down when
 # the growth itself is under 1, so a player expected to grow 0.2 doesn't
@@ -59,12 +80,12 @@ NO_DROP_BEFORE_AGE = 30
 # this year's (0 = none, 1 = all - the manual changes had none).
 GROWTH_SD = 0.6
 MOMENTUM = 0.0
-# OVR lost a year to age, from NO_DROP_BEFORE_AGE (by the age turned), not
-# counting slumps. Ages past the table use its last value. Matches Seasons
-# 7-9 (by offseason age: 29 -1.71, 30 -2.22, 31 -2.56, 32 -2.97,
-# 33 -3.22, 34 -3.64; extended past that, where they had very few players).
-DECLINE = {30: 1.63, 31: 2.14, 32: 2.48, 33: 2.89, 34: 3.14, 35: 3.56, 36: 3.92, 37: 4.4}
-# From NO_DROP_BEFORE_AGE: a little randomness either way around the
+# OVR lost a year to age, not counting slumps, by year of decline (1 = the
+# first year, at the player's decline start age); later years use the last
+# value. Seasons 7-9's decline from its first year (by offseason age there:
+# 29 -1.71, 30 -2.22, 31 -2.56, 32 -2.97, 33 -3.22, 34 -3.64; extended).
+DECLINE = [1.63, 2.14, 2.48, 2.89, 3.14, 3.56, 3.92, 4.4]
+# Once declining: a little randomness either way around the
 # decline, so some veterans hold on for a year and others drop sharply,
 # and the odd slump.
 NOISE_SD = 0.5
@@ -88,14 +109,41 @@ ESTIMATE_YOUNG_AGE = 21
 ESTIMATE_OLD_AGE = 24
 
 
-def base_growth(age):
-    return BASE_GROWTH.get(age, BASE_GROWTH[min(BASE_GROWTH)] if age < min(BASE_GROWTH) else 0.0)
+def growth_table(season=None):
+    """BASE_GROWTH, or LATE_BASE_GROWTH from LATE_GROWTH_FROM_SEASON on.
+    season: the season the OVRs are for (None = BASE_GROWTH)."""
+    if LATE_GROWTH_FROM_SEASON is not None and season is not None and season >= LATE_GROWTH_FROM_SEASON:
+        return LATE_BASE_GROWTH
+    return BASE_GROWTH
 
 
-def decline(age):
-    if age < NO_DROP_BEFORE_AGE:
+def base_growth(age, season=None):
+    table = growth_table(season)
+    return table.get(age, table[min(table)] if age < min(table) else 0.0)
+
+
+def decline_start(player_key):
+    """A player's decline start age (the age turned), drawn from
+    DECLINE_START but always the same for the same player_key (their
+    player_id), so it holds for their whole career, through re-rolls."""
+    roll = random.Random(f"decline-start-{player_key}").random()
+    for age in sorted(DECLINE_START):
+        roll -= DECLINE_START[age]
+        if roll < 0:
+            return age
+    return max(DECLINE_START)
+
+
+# The decline start used when develop() isn't given one - the most common.
+TYPICAL_DECLINE_START = max(DECLINE_START, key=DECLINE_START.get)
+
+
+def decline(age, start=None):
+    """OVR lost turning age, for a player whose decline starts at start."""
+    start = TYPICAL_DECLINE_START if start is None else start
+    if age < start:
         return 0.0
-    return DECLINE.get(age, DECLINE[max(DECLINE)])
+    return DECLINE[min(age - start, len(DECLINE) - 1)]
 
 
 def established_cap(age, ovr):
@@ -112,20 +160,25 @@ def established_cap(age, ovr):
     return min(MAX_OVR, ovr + round(remaining * share))
 
 
-def develop(age, ovr, games_share=0.0, last_luck=0.0, rng=None, cap=None):
+def develop(age, ovr, games_share=0.0, last_luck=0.0, rng=None, cap=None, start=None, season=None):
     """One preseason for one player. age: the age they turn for the coming
     season. games_share: 0-1, how much of last season they played.
     last_luck: the luck develop() returned for them last preseason (0 for
     none). cap: an established player's cap (established_cap), else None.
+    start: their decline start age (decline_start(player_id)); None for
+    TYPICAL_DECLINE_START. season: the season the new OVRs are for
+    (decides growth_table).
     Returns (new_ovr, luck) - keep luck for next year's last_luck."""
     rng = rng or random.Random()
-    if age < NO_DROP_BEFORE_AGE:
+    start = TYPICAL_DECLINE_START if start is None else start
+    if age < start:
         luck = MOMENTUM * last_luck + math.sqrt(1 - MOMENTUM ** 2) * rng.gauss(0, 1)
-        growth = base_growth(age) * (1 + GAMES_BOOST.get(age, 0.0) * max(0.0, min(1.0, games_share)))
+        growth = base_growth(age, season) \
+            * (1 + GAMES_BOOST.get(age, 0.0) * max(0.0, min(1.0, games_share)))
         change = max(0.0, growth + GROWTH_SD * min(1.0, growth) * luck)
     else:
         luck = 0.0
-        change = -decline(age) + rng.gauss(0, NOISE_SD)
+        change = -decline(age, start) + rng.gauss(0, NOISE_SD)
         if rng.random() < SLUMP_CHANCE:
             change -= rng.randint(*SLUMP_LOSS)
     top = MAX_OVR if cap is None else max(ovr, cap)
