@@ -151,7 +151,8 @@ async def plan_preseason(db, rng=None):
             new_ovr, luck = ovr, 0.0
         else:
             new_ovr, luck = pd.develop(age + 1, ovr, played / max(regular_rounds or 1, 1),
-                                       last_luck.get(player_id, 0.0), rng, new_cap)
+                                       last_luck.get(player_id, 0.0), rng, new_cap,
+                                       pd.decline_start(player_id), season_number + 1)
         changes.append({
             "player_id": player_id, "name": name, "position": position, "team_id": team_id,
             "team_name": team_name, "emoji_id": emoji_id, "age": age + 1, "games": played,
@@ -196,23 +197,27 @@ async def undo_preseason(db, season_number):
 
 
 def team_changes_embed(bot, team_name, emoji_id, rows, next_season):
-    """A team's preseason list, laid out like /roster: a field per position,
-    best players first, each with their age then how their OVR changed.
+    """A team's preseason list, highest new OVR first, laid out like
+    /matchcentre's stat table: name, age, and OVR change each in their own
+    code span (utils.code_cells) so they line up, names right-aligned and
+    the column as wide as the team's longest name. The OVR and its change
+    share a span - three a player keeps even a 46-player list well under
+    Discord's formatting limit (see the note under utils.STAT_TABLE_LEGEND).
     rows: (name, position, age, old, new)."""
-    from positions import POSITION_DISPLAY_ORDER
-    groups = {}
-    for name, position, age, old, new in sorted(rows, key=lambda r: (-r[4], r[0])):
+    from utils import code_cells
+
+    rows = sorted(rows, key=lambda r: (-r[4], -r[3], r[0]))
+    width = max([len(r[0]) for r in rows] + [len("Player")])
+    lines = [code_cells([f"{'Player':>{width}}", "Age", f"{'OVR':<11}"])]
+    for name, _position, age, old, new in rows:
         delta = new - old
-        change = f"{old} → {new} ({delta:+d})" if delta else f"{new} (=)"
-        groups.setdefault(position, []).append(f"**{name}** - {age}yo, {change}")
+        # "97 → 99  +2" or "     93   =" - the new OVR always in the same column
+        change = f"{old:>2} → {new:>2} {delta:+3d}" if delta else f"{new:>7}   ="
+        lines.append(code_cells([f"{name:>{width}}", f"{age:>3}", change]))
+
     emoji = get_team_emoji_str(bot, emoji_id)
     embed = discord.Embed(title=f"{emoji}Preseason - Player Development", color=discord.Color.teal())
-    order = list(POSITION_DISPLAY_ORDER) + sorted(p for p in groups if p not in POSITION_DISPLAY_ORDER)
-    for position in order:
-        if position in groups:
-            embed.add_field(name=position, value="\n".join(groups[position])[:1024], inline=False)
-    if not groups:
-        embed.description = "No players."
+    embed.description = "\n".join(lines)[:4096] if rows else "No players."
     return embed.set_footer(text=f"{team_name} · {len(rows)} players · OVRs for Season {next_season}")
 
 
