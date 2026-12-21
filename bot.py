@@ -484,12 +484,6 @@ async def init_db():
         if 'plays_like' not in column_names:
             await db.execute("ALTER TABLE players ADD COLUMN plays_like TEXT")
             print("Added 'plays_like' column to players table")
-        # son_of: whose son a player is ("Gary Ablett"), shown with their
-        # draft pick. Replaced plays_like, which nothing reads any more (its
-        # old values are left in place).
-        if 'son_of' not in column_names:
-            await db.execute("ALTER TABLE players ADD COLUMN son_of TEXT")
-            print("Added 'son_of' column to players table")
 
         # established_cap: the most a player who was already in the league
         # when player development began can grow to - set by the first
