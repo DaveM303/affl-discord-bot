@@ -3,7 +3,11 @@ from dotenv import load_dotenv
 
 # Load environment variables from .env file
 # Check if .env.test exists (for local testing), otherwise use .env (for production/Railway)
-if os.path.exists('.env.test'):
+# IS_TEST_BOT: True only on the test bot (.env.test is gitignored, so it only
+# exists locally - Railway never has it). Use it to switch on test-only
+# features, e.g. /scratchmatch's force_scenario option.
+IS_TEST_BOT = os.path.exists('.env.test')
+if IS_TEST_BOT:
     load_dotenv('.env.test')
     print("Loading test configuration from .env.test")
 else:

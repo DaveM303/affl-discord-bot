@@ -6,7 +6,7 @@ import discord
 from discord.ext import commands
 from discord import app_commands
 import aiosqlite
-from config import DB_PATH
+from config import DB_PATH, IS_TEST_BOT
 from utils import (is_admin_user, get_team_emoji_str, build_team_options, fetch_teams_for_dropdown, add_page_buttons,
                    fetch_stat_seasons, add_season_select, add_share_button, stat_table_header, stat_table_row,
                    STAT_TABLE_LEGEND)
@@ -1677,6 +1677,12 @@ class MatchCommands(commands.Cog):
         else:
             await self._scratch_match_batch(interaction, team1, team2, home_ground_advantage, force)
 
+
+    # force_scenario is a testing tool - only the test bot shows it (the
+    # command works the same without it: force stays None).
+    if not IS_TEST_BOT:
+        scratch_match._params.pop("force", None)
+
     @staticmethod
     def _force_draw(result):
         """Nudges the final score to an exact draw, for testing scenarios
@@ -2367,9 +2373,12 @@ class MatchSimulationView(discord.ui.View):
         self.message = None  # set by /matchsimulation right after posting
         self._refresh_button_states()
         if menu is not None:
-            set_round = discord.ui.Button(label="⏭️ Set Round", style=discord.ButtonStyle.secondary, row=1)
-            set_round.callback = self._set_round_clicked
-            self.add_item(set_round)
+            # Set Round (/setround) skips rounds without playing them - a
+            # testing tool, so only the test bot shows it.
+            if IS_TEST_BOT:
+                set_round = discord.ui.Button(label="⏭️ Set Round", style=discord.ButtonStyle.secondary, row=1)
+                set_round.callback = self._set_round_clicked
+                self.add_item(set_round)
             back = discord.ui.Button(label="◀ Main Menu", style=discord.ButtonStyle.secondary, row=1)
             back.callback = self._back_to_menu
             self.add_item(back)
