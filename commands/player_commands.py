@@ -565,7 +565,7 @@ def build_player_profile_embed(cog, data, season_number, per_game=False):
 
 
 class PlayerProfileView(discord.ui.View):
-    """A player's profile with a totals/per-game toggle. `back_view` and
+    """A player's profile with an averages/totals toggle (averages first). `back_view` and
     `back_embed`, when given, add a Back button returning to whatever menu
     opened this profile (a filter results page, or a multi-result /player
     list) so the profile can be opened and closed without re-running the
@@ -576,7 +576,7 @@ class PlayerProfileView(discord.ui.View):
         self.cog = cog
         self.data = data
         self.season_number = season_number
-        self.per_game = False
+        self.per_game = True  # averages by default; the toggle switches to totals
         self.back_view = back_view
         self.back_embed = back_embed
         self.update_components()
