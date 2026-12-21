@@ -1919,16 +1919,20 @@ class MatchCommands(commands.Cog):
                 team1_lineup = await fetch_scratch_lineup_tuples(db, team1_id)
                 team2_lineup = await fetch_scratch_lineup_tuples(db, team2_id)
 
-                # Same league-average-OVR baseline the real /scratchmatch
-                # path uses (current real lineups' average rating) - scratch
-                # teams don't have their own "league", so they're measured
-                # against the real league's current standard.
-                cursor = await db.execute(
-                    """SELECT AVG(p.overall_rating) FROM lineups l
-                       JOIN players p ON l.player_id = p.player_id AND p.team_id = l.team_id"""
-                )
-                league_avg_result = await cursor.fetchone()
-                league_avg_ovr = league_avg_result[0] if league_avg_result and league_avg_result[0] else 85.0
+                # The baseline ratings are measured against is the average of
+                # the 46 players in THIS match, not the real league's lineups
+                # - so two teams of draft prospects (all well under the
+                # league average) play like a normal game among themselves:
+                # normal tackle/mark/disposal counts, and rating gaps between
+                # the prospects count fully. Against the league average,
+                # most of a prospect team's ball went out by role alone
+                # (whatever a below-average side "shouldn't" get is shared
+                # regardless of rating), so a 71 got nearly what an 82 did,
+                # and tackles/marks came out at under half a normal game's.
+                # Teams of real players average about the league figure
+                # anyway, so they play as before.
+                ratings = [row[3] for row in team1_lineup + team2_lineup]
+                league_avg_ovr = sum(ratings) / len(ratings) if ratings else 85.0
                 variance = await self.get_match_sim_variance(db)
 
             if mode == "live":
