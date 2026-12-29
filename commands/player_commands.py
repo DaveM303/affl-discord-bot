@@ -1325,8 +1325,7 @@ class PlayerSearchResultsView(discord.ui.View):
             emoji = self.cog.get_team_emoji(emoji_id) if emoji_id else ""
             team_prefix = f"{emoji} " if emoji else ""
             ovr_display = "??" if team_name == 'Draft Pool' else str(rating)
-            delisted = "" if team_name else " - *Delisted*"
-            lines.append(f"{team_prefix}**{name}** - {position} ({ovr_display} OVR, {age}yo){delisted}")
+            lines.append(f"{team_prefix}**{name}** - {position} ({ovr_display} OVR, {age}yo)")
 
         embed = discord.Embed(
             title=f"Player Search ({len(self.players)} found)",
