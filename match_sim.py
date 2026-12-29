@@ -1257,6 +1257,17 @@ class Player:
 # margin and nearly as many different winners.
 BROWNLOW_VOTE_NOISE_STDDEV = 0.4
 
+# Lowest value the noise multiplier above can take. Without a floor the
+# gaussian could halve (or zero) a standout game's score - a 48-disposal,
+# 10-tackle best-on-ground 50% clear of the field polled nothing about one
+# time in five. Measured on the same matches over 400 seasons (Dec 2026),
+# no floor -> 0.95: a dominant game (best >= 1.4x second best before
+# noise, ~16 a season) polled 0 in 26% -> 1% and took the 3 votes in
+# 57% -> 78%; medallist median 32 -> 36 (40+ in 5% -> 18% of seasons),
+# winning margin still ~2-3, 27 -> 20 different winners. (0.85: median 34,
+# dominant 3 votes 67%; 1.0 - noise can only lift: median 37, 82%.)
+BROWNLOW_VOTE_NOISE_FLOOR = 0.95
+
 # Extra per-slot-group multiplier applied on top of brownlow_votes_proxy,
 # BEFORE noise. Empirically calibrated against realistic full-season sims
 # (18 teams, 23 rounds) rather than guessed, measuring how many of the
@@ -1618,7 +1629,8 @@ class MatchResult:
              voting does skew toward winning sides, and this also helps
              rotate the winner pool across a season (the same team doesn't
              win every week).
-          3. A per-player random multiplier (BROWNLOW_VOTE_NOISE_STDDEV) -
+          3. A per-player random multiplier (BROWNLOW_VOTE_NOISE_STDDEV,
+             never below BROWNLOW_VOTE_NOISE_FLOOR) -
              without it, the same handful of elite players would top the
              proxy almost every single week. Real field umpire judgment
              isn't a pure stat-sheet readout, and votes get spread around
@@ -1655,7 +1667,7 @@ class MatchResult:
                 if winning_team_result is not None and stat_line.player.player_id in winning_team_result.stat_lines
                 else 1.0
             )
-            noise = rng.gauss(1.0, BROWNLOW_VOTE_NOISE_STDDEV)
+            noise = max(BROWNLOW_VOTE_NOISE_FLOOR, rng.gauss(1.0, BROWNLOW_VOTE_NOISE_STDDEV))
             return stat_line.brownlow_votes_proxy * position_weight * team_weight * noise
 
         all_lines = list(self.home.stat_lines.values()) + list(self.away.stat_lines.values())
