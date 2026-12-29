@@ -1240,8 +1240,15 @@ class TeamLineupMenu(discord.ui.View):
         (season_commands.py's _try_announce_lineups). Logs a one-line entry
         to the bot logs channel, then flips the menu's Submit button to
         Unsubmit and locks further edits until that's
-        pressed."""
-        await interaction.response.defer(ephemeral=True)
+        pressed.
+
+        Defers as an UPDATE of the menu message (not a "thinking" reply) and
+        edits it through this button press's own interaction: self.message
+        holds the token of the interaction that opened the ephemeral menu,
+        which expires after 15 minutes - editing through it then failed
+        after the lineup was already saved, so the confirmation never came
+        and Discord showed "didn't respond in time"."""
+        await interaction.response.defer()
 
         async with aiosqlite.connect(DB_PATH) as db:
             cursor = await db.execute(
@@ -1294,7 +1301,8 @@ class TeamLineupMenu(discord.ui.View):
         self.clear_items()
         self.add_buttons()
         embed = await self.create_menu_embed()
-        await self.message.edit(embed=embed, view=self)
+        await interaction.edit_original_response(embed=embed, view=self)
+        self.message = await interaction.original_response()
 
         await interaction.followup.send(
             f"✅ Lineup submitted and ready for {round_display}.",
@@ -1304,8 +1312,10 @@ class TeamLineupMenu(discord.ui.View):
     async def unconfirm_lineup_callback(self, interaction: discord.Interaction):
         """Reverses submit_lineup_callback - clears lineup_confirmed so the
         team's lineup is editable again. Logged the same way as submission,
-        so bot logs show both halves of the round-planning back-and-forth."""
-        await interaction.response.defer(ephemeral=True)
+        so bot logs show both halves of the round-planning back-and-forth.
+        Edits the menu through this interaction, as submit_lineup_callback
+        does (see there)."""
+        await interaction.response.defer()
 
         async with aiosqlite.connect(DB_PATH) as db:
             cursor = await db.execute(
@@ -1342,7 +1352,8 @@ class TeamLineupMenu(discord.ui.View):
         self.clear_items()
         self.add_buttons()
         embed = await self.create_menu_embed()
-        await self.message.edit(embed=embed, view=self)
+        await interaction.edit_original_response(embed=embed, view=self)
+        self.message = await interaction.original_response()
 
         await interaction.followup.send("↩️ Lineup unsubmitted - you can make changes again.", ephemeral=True)
 

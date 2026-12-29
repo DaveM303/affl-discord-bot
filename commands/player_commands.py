@@ -52,7 +52,8 @@ class PlayerCommands(commands.Cog):
         name2="Second player name (optional)",
         name3="Third player name (optional)",
         name4="Fourth player name (optional)",
-        name5="Fifth player name (optional)"
+        name5="Fifth player name (optional)",
+        include_delisted="Also search players who aren't on a list (default: off)"
     )
     async def player_lookup(
         self,
@@ -61,7 +62,8 @@ class PlayerCommands(commands.Cog):
         name2: str = None,
         name3: str = None,
         name4: str = None,
-        name5: str = None
+        name5: str = None,
+        include_delisted: bool = False
     ):
         # Collect all non-empty search terms
         search_terms = [name for name in [name1, name2, name3, name4, name5] if name]
@@ -75,9 +77,9 @@ class PlayerCommands(commands.Cog):
                     """SELECT p.player_id, p.name, p.position, p.overall_rating, p.age, t.team_name, t.emoji_id
                        FROM players p
                        LEFT JOIN teams t ON p.team_id = t.team_id
-                       WHERE p.name LIKE ? AND p.team_id IS NOT NULL
-                       ORDER BY p.overall_rating DESC""",
-                    (f"%{search_term}%",)
+                       WHERE p.name LIKE ? AND (? OR p.team_id IS NOT NULL)
+                       ORDER BY p.team_id IS NULL, p.overall_rating DESC""",
+                    (f"%{search_term}%", include_delisted)
                 )
                 results = await cursor.fetchall()
                 all_players.extend(results)
@@ -1323,7 +1325,8 @@ class PlayerSearchResultsView(discord.ui.View):
             emoji = self.cog.get_team_emoji(emoji_id) if emoji_id else ""
             team_prefix = f"{emoji} " if emoji else ""
             ovr_display = "??" if team_name == 'Draft Pool' else str(rating)
-            lines.append(f"{team_prefix}**{name}** - {position} ({ovr_display} OVR, {age}yo)")
+            delisted = "" if team_name else " - *Delisted*"
+            lines.append(f"{team_prefix}**{name}** - {position} ({ovr_display} OVR, {age}yo){delisted}")
 
         embed = discord.Embed(
             title=f"Player Search ({len(self.players)} found)",

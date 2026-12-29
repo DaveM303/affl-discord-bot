@@ -820,17 +820,20 @@ class DraftCommands(commands.Cog):
             draft_channel_id = int(result[0]) if result and result[0] else None
             draft_channel = self.bot.get_channel(draft_channel_id) if draft_channel_id else None
 
-            # Post round header if this is the first pick of a new round
+            # Post round header if this is the first pick of a new round -
+            # i.e. the pick before it is in an earlier round (or there is
+            # none). Not "every Nth pick": rounds aren't all the same size
+            # (compensation and father-son picks are added to them), so a
+            # round-1-sized step put later headers mid-round, numbered
+            # after the round they landed in.
             if draft_channel:
-                # Get the number of picks in each round
                 cursor = await db.execute(
-                    "SELECT COUNT(*) FROM draft_picks WHERE draft_id = ? AND round_number = 1",
-                    (draft_id,)
+                    """SELECT round_number FROM draft_picks WHERE draft_id = ? AND pick_number < ?
+                       ORDER BY pick_number DESC LIMIT 1""",
+                    (draft_id, pick_num)
                 )
-                picks_per_round = (await cursor.fetchone())[0]
-
-                # Check if this pick number is the start of a new round
-                if round_header and (pick_num - 1) % picks_per_round == 0:
+                previous = await cursor.fetchone()
+                if round_header and (previous is None or previous[0] != round_number):
                     await draft_channel.send(f"**-- ROUND {round_number} --**")
 
                 # Post "on the clock" message

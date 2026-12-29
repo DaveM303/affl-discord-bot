@@ -3166,7 +3166,7 @@ class _BackToListView(discord.ui.View):
 class _MatchStatsView(discord.ui.View):
     """A completed match's stats - both teams combined into one list,
     every player's full stat line, in the "Sort by" dropdown's order
-    (default Goals), paginated BOX_SCORE_PLAYERS_PER_PAGE at a time. `data` is
+    (default Fantasy Points), paginated BOX_SCORE_PLAYERS_PER_PAGE at a time. `data` is
     MatchCommands._fetch_box_score_data's return value, fetched once and
     held here - switching stats or pages just re-sorts/re-renders in
     memory, no re-query needed. parent_view is whichever fixture view this
@@ -3174,7 +3174,7 @@ class _MatchStatsView(discord.ui.View):
     same create_embed()/is-a-View interface "Main menu" needs. May be None
     when the caller has no menu to return to, in which case no "Main menu"
     button is rendered."""
-    def __init__(self, parent_view, data, selected_stat="goals"):
+    def __init__(self, parent_view, data, selected_stat="fantasy_points"):
         super().__init__(timeout=1800)
         self.parent_view = parent_view
         self.data = data
